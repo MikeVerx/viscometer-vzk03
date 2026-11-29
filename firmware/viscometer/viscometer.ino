@@ -7,15 +7,19 @@
  *   viscometer.ino  — setup/loop, моторы, глобальное состояние, хранение
  *   config.h        — пины, геометрия, константы, struct Config
  *   measure.ino     — датчик силы и расчёт реологии
- *   ui.ino          — OLED-экран и 4 кнопки
+ *   ui.ino          — OLED-экран (SH1106, U8g2) и 4 кнопки
  *   web.ino         — веб-интерфейс и REST API
  *   wifi_mgr.ino    — WiFi, точка доступа, NTP
  *   telemetry.ino   — HTTP POST JSON на внешний ресурс (опционально)
  *
  * Библиотеки (Менеджер библиотек Arduino IDE):
- *   Adafruit SSD1306 (+ Adafruit GFX), HX711 (bogde), ArduinoJson (v7)
+ *   U8g2 (дисплей SH1106 + кириллица), HX711 (bogde), ArduinoJson (v7)
  *
  * БЕЗ тахометра, БЕЗ термодатчика: ротор + подъём + тензодатчик + OLED.
+ *
+ * ВАЖНО: панель модуля — 1.3" SH1106 (НЕ SSD1306). Классическая ошибка —
+ * инициализация SH1106 как SSD1306: картинка съезжает и мусорится.
+ * Шрифты — только с суффиксом _t_cyrillic, иначе русский текст = мусор.
  */
 
 #include <WiFi.h>
@@ -23,8 +27,7 @@
 #include <DNSServer.h>
 #include <HTTPClient.h>
 #include <Wire.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <U8g2lib.h>
 #include <HX711.h>
 #include <ArduinoJson.h>
 #include <LittleFS.h>
@@ -32,7 +35,8 @@
 #include "config.h"
 
 // ----------------------------- ОБЪЕКТЫ ----------------------------------------
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+// 1.3" OLED 128x64, контроллер SH1106, аппаратный I2C.
+U8G2_SH1106_128X64_NONAME_1_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
 WebServer        server(80);
 DNSServer        dnsServer;
 HX711            scale;
@@ -113,18 +117,19 @@ void setup() {
   digitalWrite(LIFT_ENABLE_PIN, HIGH);
   digitalWrite(ROTOR_DIR_PIN, LOW);
 
-  // OLED
+  // OLED: SH1106 через U8g2 (кириллица — enableUTF8Print + шрифты _t_cyrillic)
   Wire.begin(OLED_SDA, OLED_SCL);
-  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println(F("OLED не найден — проверь SDA=21/SCL=22"));
-  }
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.println(F("ViscoMeter VZK03+"));
-  display.println(F("Загрузка..."));
-  display.display();
+  display.begin();
+  display.enableUTF8Print();
+  display.setFontPosTop();
+  display.setFont(u8g2_font_6x12_t_cyrillic);
+  display.firstPage();
+  do {
+    display.setCursor(0, 0);
+    display.print(F("ViscoMeter VZK03+"));
+    display.setCursor(0, 14);
+    display.print(F("Загрузка..."));
+  } while (display.nextPage());
 
   LittleFS.begin(true);
   loadConfig();
