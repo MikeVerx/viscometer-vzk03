@@ -1,31 +1,27 @@
-/* measure.ino — датчики и управление моторами */
+/*
+ * measure.ino — тензодатчик HX711 и расчёт реологии
+ *
+ * Теория (LC-RV, J.Chem.Educ. 2025):
+ *   скорость сдвига  γ̇ = Rb * ω / G ,  ω = 2π*RPM/60 ,  G = Rc - Rb
+ *   напряжение сдвига τ = F / (2π * Rc * h)
+ *   вязкость         μ = τ / γ̇   (μ_прил = τ/γ̇ для неньютоновских)
+ */
 
-void loopSensors() {
-  // HX711
+void readSensors() {
   if (scale.is_ready()) {
-    float g = scale.get_units(5);
-    if (fabsf(g) < 0.02f) g = 0.0f;
-    g_forceGrams = 0.7f * g_forceGrams + 0.3f * g;
+    float g = scale.get_units(10);                 // среднее из 10, граммы
+    if (fabsf(g) < 0.02f) g = 0.0f;              // мёртвая зона
+    g_forceGrams = 0.5f * g_forceGrams + 0.5f * g;
   }
-
-  // DS18B20 (раз в секунду)
-  static unsigned long lastTemp = 0;
-  if (millis() - lastTemp > 1000) {
-    lastTemp = millis();
-    tempSensors.requestTemperatures();
-    float t = tempSensors.getTempCByIndex(0);
-    if (t > -50.0f && t < 150.0f) g_temperature = t;
-  }
-
   computeRheology();
 }
 
 void computeRheology() {
   float rpm = g_motorOn ? g_rpmTarget : 0.0f;
 
-  float rb = cfg.rb / 1000.0f;
-  float rc = cfg.rc / 1000.0f;
-  float h  = cfg.h  / 1000.0f;
+  float rb = cfg.rb / 1000.0f;   // м
+  float rc = cfg.rc / 1000.0f;   // м
+  float h  = cfg.h  / 1000.0f;   // м
   float gap = rc - rb;
 
   if (gap <= 0.0005f) { g_shearRate = 0; g_shearStress = 0; g_viscosity = 0; return; }
@@ -33,16 +29,16 @@ void computeRheology() {
   float omega = rpm * 2.0f * PI / 60.0f;
   g_shearRate = (rpm > 0.5f) ? rb * omega / gap : 0.0f;
 
-  float fN = fabsf(g_forceGrams) * 9.80665f / 1000.0f;
+  float fN = fabsf(g_forceGrams) * 9.80665f / 1000.0f;   // г -> Н
   float area = 2.0f * PI * rc * h;
   g_shearStress = (area > 0.0f) ? fN / area : 0.0f;
-  g_viscosity   = (g_shearRate > 0.1f) ? g_shearStress / g_shearRate : 0.0f;
 
-  // Стабильность: ±5% вязкости в течение 3 сек
+  g_viscosity = (g_shearRate > 0.1f) ? g_shearStress / g_shearRate : 0.0f;
+
+  // стабильность: ±5% вязкости 3 секунды подряд
   static float prevVisc = 0;
   static unsigned long stableSince = 0;
-  if (g_motorOn
-      && fabsf(g_viscosity - prevVisc) <= g_viscosity * 0.05f) {
+  if (g_motorOn && fabsf(g_viscosity - prevVisc) <= g_viscosity * 0.05f) {
     if (stableSince == 0) stableSince = millis();
     g_stable = (millis() - stableSince > 3000);
   } else {
@@ -50,48 +46,4 @@ void computeRheology() {
     g_stable = false;
   }
   prevVisc = g_viscosity;
-}
-
-void loopMotor() {
-  // --- Ротор (PWM на STEP) ---
-  if (g_motorOn) {
-    digitalWrite(ROTOR_DIR_PIN, LOW);
-    digitalWrite(ROTOR_ENABLE_PIN, LOW); // LOW = включено
-    int freq = (int)(g_rpmTarget * (float)MICROSTEPS * (float)TACH_SLOTS / 60.0f);
-    if (freq < 10) freq = 10;
-    ledcSetup(PWM_CHANNEL, freq, PWM_RES);
-    ledcWrite(PWM_CHANNEL, 128); // 50% duty
-  } else {
-    ledcWrite(PWM_CHANNEL, 0);
-    digitalWrite(ROTOR_ENABLE_PIN, HIGH); // HIGH = выключено
-  }
-
-  // --- Подъём (шаговые импульсы вручную) ---
-  static unsigned long lastLiftStep = 0;
-  if (g_liftUp && !g_liftDown) {
-    if (digitalRead(LIFT_ENDSTOP_PIN) == HIGH) {
-      digitalWrite(LIFT_ENABLE_PIN, LOW);
-      digitalWrite(LIFT_DIR_PIN, HIGH);
-      if (micros() - lastLiftStep >= 500) { // 500 мкс = 1000 шаг/с
-        lastLiftStep = micros();
-        digitalWrite(LIFT_STEP_PIN, HIGH);
-        delayMicroseconds(10);
-        digitalWrite(LIFT_STEP_PIN, LOW);
-      }
-    } else {
-      g_liftUp = false;
-      digitalWrite(LIFT_ENABLE_PIN, HIGH);
-    }
-  } else if (g_liftDown && !g_liftUp) {
-    digitalWrite(LIFT_ENABLE_PIN, LOW);
-    digitalWrite(LIFT_DIR_PIN, LOW);
-    if (micros() - lastLiftStep >= 500) {
-      lastLiftStep = micros();
-      digitalWrite(LIFT_STEP_PIN, HIGH);
-      delayMicroseconds(10);
-      digitalWrite(LIFT_STEP_PIN, LOW);
-    }
-  } else {
-    digitalWrite(LIFT_ENABLE_PIN, HIGH);
-  }
 }
