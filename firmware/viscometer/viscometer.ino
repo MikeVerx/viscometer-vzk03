@@ -1,10 +1,21 @@
 /*
- * ViscoMeter LC-RV — ВЗК.03+
- * ESP32 DevKit, Arduino IDE
- * 
- * Без тахометра, без нагревателя.
- * Ротор + подъём на TMC2209 через адаптеры Keyes.
- * Пины только правый ряд + кнопки/концевик слева.
+ * ViscoMeter VZK03+ — низкостоимостный ротационный вискозиметр
+ * Контроллер: ESP32 DevKit (Arduino IDE, ядро ESP32 3.x)
+ * Основано на: J. Chem. Educ. 2025, 102, 1138−1145 (LC-RV)
+ *
+ * Состав проекта (вкладки Arduino IDE):
+ *   viscometer.ino  — setup/loop, моторы, глобальное состояние, хранение
+ *   config.h        — пины, геометрия, константы, struct Config
+ *   measure.ino     — датчик силы и расчёт реологии
+ *   ui.ino          — OLED-экран и 4 кнопки
+ *   web.ino         — веб-интерфейс и REST API
+ *   wifi_mgr.ino    — WiFi, точка доступа, NTP
+ *   telemetry.ino   — HTTP POST JSON на внешний ресурс (опционально)
+ *
+ * Библиотеки (Менеджер библиотек Arduino IDE):
+ *   Adafruit SSD1306 (+ Adafruit GFX), HX711 (bogde), ArduinoJson (v7)
+ *
+ * БЕЗ тахометра, БЕЗ термодатчика: ротор + подъём + тензодатчик + OLED.
  */
 
 #include <WiFi.h>
@@ -15,305 +26,224 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <HX711.h>
-#include <OneWire.h>
-#include <DallasTemperature.h>
 #include <ArduinoJson.h>
 #include <LittleFS.h>
 #include <time.h>
 #include "config.h"
 
-// --- объекты ---
+// ----------------------------- ОБЪЕКТЫ ----------------------------------------
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 WebServer        server(80);
 DNSServer        dnsServer;
 HX711            scale;
-OneWire          oneWire(ONE_WIRE_BUS);
-DallasTemperature tempSensors(&oneWire);
 
-// --- глобальное состояние ---
-float g_forceGrams    = 0.0f;
-float g_temperature   = NAN;
-float g_rpmTarget     = 100.0f;
-float g_shearRate     = 0.0f;
-float g_shearStress   = 0.0f;
-float g_viscosity     = 0.0f;
+// ----------------------------- СОСТОЯНИЕ --------------------------------------
+float   g_forceGrams = 0.0f;
+float   g_shearRate = 0.0f;        // 1/с
+float   g_shearStress = 0.0f;      // Па
+float   g_viscosity = 0.0f;        // Па·с
+float   g_rpmTarget = 100.0f;
 
-bool  g_motorOn       = false;
-bool  g_stable        = false;
-bool  g_liftUp        = false;
-bool  g_liftDown      = false;
-bool  g_bannerDismissed = false;
-bool  g_staConnected  = false;
-bool  g_apActive      = false;
+bool    g_motorOn = false;
+bool    g_stable = false;
+bool    g_liftUp = false;
+bool    g_liftDown = false;
+bool    g_bannerDismissed = false;
+bool    g_staConnected = false;
+bool    g_apActive = false;
+bool    g_timeSynced = false;
 
-unsigned long g_lastMeasureSave = 0;
-unsigned long g_lastTelemetry = 0;
+String  g_lastMeasurementId = "-";
+uint32_t g_lastSensorMs = 0;
+uint32_t g_lastDisplayMs = 0;
+uint32_t g_lastTelemetryMs = 0;
+float   g_lastRotorPps = -1.0f;    // частота STEP ротора (не перенастраивать без нужды)
 
-// --- структура конфига ---
-struct Config {
-  char     wifiSsid[33] = "";
-  char     wifiPass[65] = "";
-  float    scale = 420.0f;
-  float    rb = RB_DEFAULT_MM;
-  float    rc = RC_DEFAULT_MM;
-  float    h  = H_DEFAULT_MM;
-  float    targetRpm = 100.0f;
-  long     tzOffsetSec = 3 * 3600L;
-  char     telemetryUrl[128] = "";
-  char     telemetryToken[64] = "";
-  char     lastDate[9] = "";
-  uint16_t dailyCounter = 0;
-  uint16_t offlineCounter = 0;
-};
-Config cfg;
-
+// история промеров
 struct Hist { char id[20]; char dt[20]; float visc; float rpm; };
-Hist g_hist[MAX_HIST];
-int g_histCount = 0;
-int g_histPos = 0;
+Hist    g_hist[MAX_HIST];
+int     g_histCount = 0;
+int     g_histPos = 0;
 
-// --- прототипы ---
-void setupPins();
-void setupMotor();
-void setupSensors();
-void setupDisplay();
-void setupStorage();
-void setupWiFi();
-void setupWeb();
+// ----------------------------- ПРОТОТИПЫ ---------------------------------------
 void loadConfig();
 void saveConfig();
-String generateId();
-void saveMeasurement();
-void loadHistory();
-void sendTelemetryMeasurement(const String& id, const String& dt);
+void loadHistoryFromCsv();
+void appendCsvLine(const String& id, const String& dt);
+void pushHistory(const char* id, const char* dt, float visc, float rpm);
+String makeMeasurementId();
+String dateTimeString();
+bool   timeValid();
+void readSensors();
 void computeRheology();
-void loopSensors();
-void loopMotor();
-void loopButtons();
-void loopDisplay();
-void loopWiFi();
-void loopWeb();
-void loopTelemetry();
+void rotorUpdate();
+void liftUpdate();
+void handleButtons();
+void drawScreen();
+void wifiInit();
+void startNtp();
+String apName();
+String wifiStatusText();
+void webInit();
+void sendTelemetryLive();
+void sendTelemetryMeasurement(const String& id, const String& dt);
+void saveMeasurement();
 
+// ----------------------------- SETUP ------------------------------------------
 void setup() {
   Serial.begin(115200);
-  delay(300);
-  Serial.println("\n=== ViscoMeter LC-RV " FW_VERSION " ===");
+  delay(200);
+  Serial.println(F("=== ViscoMeter VZK03+ ==="));
 
-  if (!LittleFS.begin(true)) {
-    Serial.println("LittleFS fail!");
-  }
-
-  setupPins();
-  setupMotor();
-  setupSensors();
-  setupDisplay();
-  setupStorage();
-  setupWiFi();
-  setupWeb();
-
-  display.clearDisplay();
-  display.setCursor(0, 0);
-  display.println(F("ViscoMeter LC-RV"));
-  display.println(F(FW_VERSION));
-  display.println(F("Init OK"));
-  display.display();
-  delay(800);
-}
-
-void loop() {
-  dnsServer.processNextRequest();
-  server.handleClient();
-  loopButtons();
-  loopSensors();
-  loopMotor();
-  loopDisplay();
-  loopWiFi();
-  loopTelemetry();
-  delay(10);
-}
-
-// ==================== SETUP ====================
-
-void setupPins() {
-  // Ротор
+  // кнопки
+  pinMode(BTN_OK,   INPUT_PULLUP);
+  pinMode(BTN_UP,   INPUT_PULLUP);
+  pinMode(BTN_DOWN, INPUT_PULLUP);
+  pinMode(BTN_BACK, INPUT_PULLUP);
+  // концевик
+  pinMode(LIFT_ENDSTOP_PIN, INPUT_PULLUP);
+  // моторы — сразу выключены
   pinMode(ROTOR_STEP_PIN, OUTPUT);
   pinMode(ROTOR_DIR_PIN,  OUTPUT);
   pinMode(ROTOR_ENABLE_PIN, OUTPUT);
-  
-  // Подъём
   pinMode(LIFT_STEP_PIN,  OUTPUT);
   pinMode(LIFT_DIR_PIN,   OUTPUT);
   pinMode(LIFT_ENABLE_PIN, OUTPUT);
-
-  // Концевик
-  pinMode(LIFT_ENDSTOP_PIN, INPUT_PULLUP);
-
-  // Кнопки
-  pinMode(BTN_UP,   INPUT_PULLUP);
-  pinMode(BTN_DOWN, INPUT_PULLUP);
-  pinMode(BTN_OK,   INPUT_PULLUP);
-  pinMode(BTN_BACK, INPUT_PULLUP);
-
-  // Сразу выключаем моторы (HIGH = выключено для TMC2209)
-  digitalWrite(ROTOR_ENABLE_PIN, HIGH);
+  digitalWrite(ROTOR_ENABLE_PIN, HIGH);  // TMC2209: HIGH = выключено
   digitalWrite(LIFT_ENABLE_PIN, HIGH);
-}
+  digitalWrite(ROTOR_DIR_PIN, LOW);
 
-void setupMotor() {
-  ledcSetup(PWM_CHANNEL, PWM_FREQ, PWM_RES);
-  ledcAttachPin(ROTOR_STEP_PIN, PWM_CHANNEL);
-  ledcWrite(PWM_CHANNEL, 0);
-}
-
-void setupSensors() {
-  scale.begin(HX711_DT, HX711_SCK);
-  scale.set_scale(cfg.scale);
-  scale.tare();
-  tempSensors.begin();
-  tempSensors.setResolution(12);
-}
-
-void setupDisplay() {
+  // OLED
   Wire.begin(OLED_SDA, OLED_SCL);
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println("OLED fail");
+    Serial.println(F("OLED не найден — проверь SDA=21/SCL=22"));
   }
   display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(F("ViscoMeter VZK03+"));
+  display.println(F("Загрузка..."));
   display.display();
-}
 
-void setupStorage() {
+  LittleFS.begin(true);
   loadConfig();
-  loadHistory();
-}
-
-void setupWiFi() {
-  WiFi.mode(WIFI_AP_STA);
-  String apName = "ViscoMeter-" + String((uint32_t)ESP.getEfuseMac(), HEX);
-  WiFi.softAP(apName.c_str(), AP_PASSWORD);
-  g_apActive = true;
-  dnsServer.start(53, "*", WiFi.softAPIP());
-  if (strlen(cfg.wifiSsid) > 0) {
-    WiFi.begin(cfg.wifiSsid, cfg.wifiPass);
-  }
-}
-
-// ==================== STORAGE ====================
-
-void loadConfig() {
-  if (!LittleFS.exists(CFG_PATH)) { saveConfig(); return; }
-  File f = LittleFS.open(CFG_PATH, "r");
-  if (!f) return;
-  JsonDocument d;
-  if (deserializeJson(d, f) == DeserializationError::Ok) {
-    strlcpy(cfg.wifiSsid, d["wifiSsid"] | "", sizeof(cfg.wifiSsid));
-    strlcpy(cfg.wifiPass, d["wifiPass"] | "", sizeof(cfg.wifiPass));
-    cfg.scale = d["scale"] | 420.0f;
-    cfg.rb = d["rb"] | RB_DEFAULT_MM;
-    cfg.rc = d["rc"] | RC_DEFAULT_MM;
-    cfg.h  = d["h"]  | H_DEFAULT_MM;
-    cfg.targetRpm = d["targetRpm"] | 100.0f;
-    cfg.tzOffsetSec = d["tzOffsetSec"] | (3*3600L);
-    strlcpy(cfg.telemetryUrl, d["telemetryUrl"] | "", sizeof(cfg.telemetryUrl));
-    strlcpy(cfg.telemetryToken, d["telemetryToken"] | "", sizeof(cfg.telemetryToken));
-    strlcpy(cfg.lastDate, d["lastDate"] | "", sizeof(cfg.lastDate));
-    cfg.dailyCounter = d["dailyCounter"] | 0;
-    cfg.offlineCounter = d["offlineCounter"] | 0;
-  }
-  f.close();
   g_rpmTarget = cfg.targetRpm;
+
+  scale.begin(HX711_DT, HX711_SCK);
+  scale.set_scale(cfg.scale);
+  scale.tare(20);
+
+  wifiInit();
+  webInit();
+  loadHistoryFromCsv();
+
+  Serial.println(F("Готов. IP точки доступа: 192.168.4.1"));
 }
 
-void saveConfig() {
-  JsonDocument d;
-  d["wifiSsid"] = cfg.wifiSsid;
-  d["wifiPass"] = cfg.wifiPass;
-  d["scale"] = cfg.scale;
-  d["rb"] = cfg.rb; d["rc"] = cfg.rc; d["h"] = cfg.h;
-  d["targetRpm"] = cfg.targetRpm;
-  d["tzOffsetSec"] = cfg.tzOffsetSec;
-  d["telemetryUrl"] = cfg.telemetryUrl;
-  d["telemetryToken"] = cfg.telemetryToken;
-  d["lastDate"] = cfg.lastDate;
-  d["dailyCounter"] = cfg.dailyCounter;
-  d["offlineCounter"] = cfg.offlineCounter;
-  File f = LittleFS.open(CFG_PATH, "w");
-  if (f) { serializeJson(d, f); f.close(); }
+// ----------------------------- LOOP -------------------------------------------
+void loop() {
+  server.handleClient();
+  dnsServer.processNextRequest();
+
+  uint32_t now = millis();
+
+  // сенсоры, раз в 300 мс
+  if (now - g_lastSensorMs >= 300) {
+    g_lastSensorMs = now;
+    readSensors();
+  }
+
+  rotorUpdate();
+  liftUpdate();
+  handleButtons();
+
+  // экран, раз в 500 мс
+  if (now - g_lastDisplayMs >= 500) {
+    g_lastDisplayMs = now;
+    drawScreen();
+  }
+
+  // live-телеметрия, раз в 60 с
+  if (now - g_lastTelemetryMs >= 60000) {
+    g_lastTelemetryMs = now;
+    sendTelemetryLive();
+  }
 }
 
-String generateId() {
-  char buf[20];
-  if (g_staConnected && time(nullptr) > 1609459200) {
-    time_t now = time(nullptr) + cfg.tzOffsetSec;
-    struct tm *t = gmtime(&now);
-    char today[9];
-    snprintf(today, sizeof(today), "%04d%02d%02d", t->tm_year+1900, t->tm_mon+1, t->tm_mday);
-    if (strcmp(cfg.lastDate, today) != 0) {
-      strlcpy(cfg.lastDate, today, sizeof(cfg.lastDate));
-      cfg.dailyCounter = 0;
+// ----------------------------- РОТОР ------------------------------------------
+// STEP генерируется аппаратным PWM (LEDC) ядра 3.x:
+//   ledcAttach(pin, freq, res) — вместо старых ledcSetup/ledcAttachPin
+//   ledcWrite(pin, duty)       — вместо ledcWrite(channel, duty)
+void rotorUpdate() {
+  float pps = g_rpmTarget * PULSES_PER_REV / 60.0f;  // импульсов/с на STEP
+  if (g_motorOn && pps > 0) {
+    digitalWrite(ROTOR_ENABLE_PIN, LOW);               // EN активен LOW
+    if (fabsf(pps - g_lastRotorPps) > 0.5f) {          // перенастройка только при смене скорости
+      ledcAttach(ROTOR_STEP_PIN, (uint32_t)(pps + 0.5f), PWM_RES);
+      g_lastRotorPps = pps;
     }
-    cfg.dailyCounter++;
-    snprintf(buf, sizeof(buf), "%s-%04d", today, cfg.dailyCounter);
+    ledcWrite(ROTOR_STEP_PIN, 128);                    // меандр 50%
   } else {
-    cfg.offlineCounter++;
-    snprintf(buf, sizeof(buf), "OFF-%04d", cfg.offlineCounter);
+    ledcWrite(ROTOR_STEP_PIN, 0);
+    digitalWrite(ROTOR_ENABLE_PIN, HIGH);
+    g_lastRotorPps = -1.0f;
   }
+}
+
+void setMotor(bool on) {
+  g_motorOn = on;
+  g_stable = false;
+  rotorUpdate();
+}
+
+void setTargetRpm(float rpm) {
+  if (rpm < 5.0f)  rpm = 5.0f;
+  if (rpm > 400.0f) rpm = 400.0f;
+  g_rpmTarget = rpm;
+  cfg.targetRpm = rpm;
   saveConfig();
-  return String(buf);
+  rotorUpdate();
 }
 
+// ----------------------------- ПОДЪЁМ -----------------------------------------
+void liftUpdate() {
+  static unsigned long lastLiftStep = 0;
+  if (g_liftUp && !g_liftDown) {
+    if (digitalRead(LIFT_ENDSTOP_PIN) == HIGH) {   // концевик не нажат
+      digitalWrite(LIFT_ENABLE_PIN, LOW);
+      digitalWrite(LIFT_DIR_PIN, HIGH);
+      if (micros() - lastLiftStep >= 500) {          // 500 мкс = 1000 шаг/с
+        lastLiftStep = micros();
+        digitalWrite(LIFT_STEP_PIN, HIGH);
+        delayMicroseconds(10);
+        digitalWrite(LIFT_STEP_PIN, LOW);
+      }
+    } else {                                         // концевик сработал — стоп
+      g_liftUp = false;
+      digitalWrite(LIFT_ENABLE_PIN, HIGH);
+    }
+  } else if (g_liftDown && !g_liftUp) {
+    digitalWrite(LIFT_ENABLE_PIN, LOW);
+    digitalWrite(LIFT_DIR_PIN, LOW);
+    if (micros() - lastLiftStep >= 500) {
+      lastLiftStep = micros();
+      digitalWrite(LIFT_STEP_PIN, HIGH);
+      delayMicroseconds(10);
+      digitalWrite(LIFT_STEP_PIN, LOW);
+    }
+  } else {
+    digitalWrite(LIFT_ENABLE_PIN, HIGH);
+  }
+}
+
+// ----------------------------- ПРОМЕР -------------------------------------------
 void saveMeasurement() {
-  String id = generateId();
-  char dt[20];
-  time_t now = time(nullptr) + cfg.tzOffsetSec;
-  struct tm *t = gmtime(&now);
-  if (g_staConnected && now > 1609459200)
-    snprintf(dt, sizeof(dt), "%02d.%02d.%04d %02d:%02d:%02d",
-             t->tm_mday, t->tm_mon+1, t->tm_year+1900, t->tm_hour, t->tm_min, t->tm_sec);
-  else
-    strlcpy(dt, "--.--.---- --:--:--", sizeof(dt));
-
-  bool exists = LittleFS.exists(DATA_PATH);
-  File f = LittleFS.open(DATA_PATH, "a");
-  if (f) {
-    if (!exists) f.println("id,datetime,rpm,shear_rate,shear_stress,viscosity_pa_s,temp_c,force_g");
-    f.printf("%s,%s,%.1f,%.3f,%.3f,%.4f,%.2f,%.2f\n",
-             id.c_str(), dt, g_rpmTarget, g_shearRate, g_shearStress,
-             g_viscosity, g_temperature, g_forceGrams);
-    f.close();
-  }
-
-  int idx = g_histPos % MAX_HIST;
-  strlcpy(g_hist[idx].id, id.c_str(), sizeof(g_hist[idx].id));
-  strlcpy(g_hist[idx].dt, dt, sizeof(g_hist[idx].dt));
-  g_hist[idx].visc = g_viscosity;
-  g_hist[idx].rpm = g_rpmTarget;
-  g_histPos++;
-  if (g_histCount < MAX_HIST) g_histCount++;
-
-  sendTelemetryMeasurement(id, String(dt));
-}
-
-void loadHistory() {
-  if (!LittleFS.exists(DATA_PATH)) return;
-  File f = LittleFS.open(DATA_PATH, "r");
-  if (!f) return;
-  String header = f.readStringUntil('\n');
-  g_histCount = 0; g_histPos = 0;
-  while (f.available() && g_histCount < MAX_HIST) {
-    String line = f.readStringUntil('\n');
-    if (line.length() < 10) continue;
-    int p1 = line.indexOf(',');
-    int p2 = line.indexOf(',', p1+1);
-    int p6 = line.lastIndexOf(',');
-    int p5 = line.lastIndexOf(',', p6-1);
-    strlcpy(g_hist[g_histCount].id, line.substring(0, p1).c_str(), sizeof(g_hist[0].id));
-    strlcpy(g_hist[g_histCount].dt, line.substring(p1+1, p2).c_str(), sizeof(g_hist[0].dt));
-    g_hist[g_histCount].visc = line.substring(p5+1, p6).toFloat();
-    g_hist[g_histCount].rpm  = line.substring(p2+1, line.indexOf(',', p2+1)).toFloat();
-    g_histCount++;
-  }
-  g_histPos = g_histCount;
-  f.close();
+  String id = makeMeasurementId();
+  String dt = dateTimeString();
+  g_lastMeasurementId = id;
+  appendCsvLine(id, dt);
+  pushHistory(id.c_str(), dt.c_str(), g_viscosity, g_rpmTarget);
+  sendTelemetryMeasurement(id, dt);
+  Serial.println("Промер " + id + " сохранён, вязкость " + String(g_viscosity, 5) + " Pa.s");
 }
