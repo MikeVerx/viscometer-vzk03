@@ -55,7 +55,7 @@ struct ServerCallbacks:BLEServerCallbacks{
 void startBle(){using namespace BleBridge;mutex=xSemaphoreCreateMutex();if(!mutex)return;
  BLEDevice::init(apName);BLESecurity::setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);BLESecurity::setCapability(ESP_IO_CAP_OUT);BLESecurity::setKeySize(16);BLESecurity::setInitEncryptionKey();BLESecurity::setRespEncryptionKey();BLESecurity::setPassKey(true,pairPin);BLESecurity::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_MITM);
  device=BLEDevice::createServer();device->setCallbacks(new ServerCallbacks());BLEService* service=device->createService(SERVICE);
- auto* stop=service->createCharacteristic(STOP,BLECharacteristic::PROPERTY_WRITE);stop->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);stop->setCallbacks(new StopCallbacks());auto* rx=service->createCharacteristic(RX,BLECharacteristic::PROPERTY_WRITE);tx=service->createCharacteristic(TX,BLECharacteristic::PROPERTY_READ);
+ auto* stop=service->createCharacteristic(STOP,BLECharacteristic::PROPERTY_WRITE);stop->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);stop->setCallbacks(new StopCallbacks());auto* rx=service->createCharacteristic(BleBridge::RX,BLECharacteristic::PROPERTY_WRITE);tx=service->createCharacteristic(BleBridge::TX,BLECharacteristic::PROPERTY_READ);
  rx->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);tx->setAccessPermissions(ESP_GATT_PERM_READ_ENC_MITM);
  rx->setCallbacks(new RxCallbacks());tx->setValue("P");service->start();auto* ad=BLEDevice::getAdvertising();ad->addServiceUUID(SERVICE);ad->setScanResponse(true);BLEDevice::startAdvertising();
 }
