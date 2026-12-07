@@ -112,7 +112,12 @@ jobs:
             "$RUNNER_TEMP/firmware_test" | tee ci-output/firmware-test.log
           fi
           mkdir -p "$RUNNER_TEMP/vzk-build"
-          arduino-cli compile --fqbn "$FQBN" --output-dir "$RUNNER_TEMP/vzk-build" "$src" 2>&1 | tee ci-output/firmware-build.log
+          arduino-cli compile --fqbn "$FQBN" \
+            --build-property 'compiler.optimization_flags=-Oz' \
+            --build-property 'compiler.c.extra_flags=-flto=auto' \
+            --build-property 'compiler.cpp.extra_flags=-flto=auto' \
+            --build-property 'compiler.c.elf.extra_flags=-flto=auto -Oz' \
+            --output-dir "$RUNNER_TEMP/vzk-build" "$src" 2>&1 | tee ci-output/firmware-build.log
           python3 - "$src" "$RUNNER_TEMP/vzk-build" <<'PY'
           import hashlib, pathlib, re, struct, sys
           src, build = map(pathlib.Path, sys.argv[1:])
