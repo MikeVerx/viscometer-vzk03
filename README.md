@@ -17,6 +17,7 @@
 ## Прошивка
 
 См. [`docs/VZK03_FIRMWARE_GUIDE.md`](docs/VZK03_FIRMWARE_GUIDE.md)
+Для экспериментальной прошивки 3.3.0 TMC2209 см. [сборку ESP32 через GitHub Actions](docs/BUILD_ESP32.md).
 
 ## Репозиторий
 
