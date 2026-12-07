@@ -1,0 +1,146 @@
+name: VZK03 ESP32 build
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'firmware/v3/**'
+      - '.github/workflows/vzk03-build.yml'
+  pull_request:
+    paths:
+      - 'firmware/v3/**'
+      - '.github/workflows/vzk03-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ESP_INDEX: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      FQBN: esp32:esp32:esp32:FlashSize=4M
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: '1.3.1'
+      - name: Install pinned ESP32 toolchain and libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          arduino-cli core update-index --additional-urls "$ESP_INDEX"
+          arduino-cli core install esp32:esp32@3.3.10 --additional-urls "$ESP_INDEX"
+          arduino-cli lib update-index
+          arduino-cli lib install 'U8g2@2.36.12' 'HX711 Arduino Library@0.7.5'
+          mkdir -p ci-output
+          {
+            arduino-cli version
+            arduino-cli core list
+            arduino-cli lib list
+            printf 'Source SHA: %s\n' "$GITHUB_SHA"
+            printf 'FQBN: %s\n' "$FQBN"
+          } | tee ci-output/toolchain.txt
+      - name: Compile dependency smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/toolchain_probe"
+          cat > "$RUNNER_TEMP/toolchain_probe/toolchain_probe.ino" <<'EOF'
+          #include <Arduino.h>
+          #include <Wire.h>
+          #include <U8g2lib.h>
+          #include <HX711.h>
+          #include <WiFi.h>
+          #include <WebServer.h>
+          #include <DNSServer.h>
+          #include <Preferences.h>
+          #include <BLEDevice.h>
+          #include <BLESecurity.h>
+          #include <WiFiClientSecure.h>
+          #include <HTTPClient.h>
+          #include <Update.h>
+          #include <esp_ota_ops.h>
+          #include <mbedtls/sha256.h>
+          U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+          HX711 scale;
+          WebServer server(80);
+          DNSServer dns;
+          Preferences prefs;
+          WiFiClientSecure tls;
+          HTTPClient http;
+          void setup() {
+            oled.begin();
+            scale.begin(16, 4);
+            prefs.begin("ci-probe", true);
+            WiFi.mode(WIFI_STA);
+            BLEDevice::init("CI probe");
+            server.begin();
+            Serial.begin(115200);
+            Serial.println(Update.isRunning());
+            Serial.println(esp_ota_get_running_partition() != nullptr);
+          }
+          void loop() {}
+          EOF
+          arduino-cli compile --fqbn "$FQBN" "$RUNNER_TEMP/toolchain_probe" 2>&1 | tee ci-output/probe.log
+          echo 'Toolchain and dependency compile passed. Probe is NOT a device firmware.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Build current firmware when source is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=firmware/v3/viscometer
+          if [[ ! -f "$src/viscometer.ino" ]]; then
+            echo 'Only toolchain probe: v3 sources not in repository yet. Legacy firmware deliberately excluded.' | tee ci-output/source-status.txt
+            cat ci-output/source-status.txt >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test -f "$src/firmware.cpp"
+          test -f "$src/partitions.csv"
+          grep -Eq 'VERSION\[\][[:space:]]*=[[:space:]]*"3\.[0-9]+\.[0-9]+-' "$src/config.h"
+          if [[ -d firmware/v3/tests ]]; then
+            g++ -std=c++17 -O2 firmware/v3/tests/core_test.cpp -o "$RUNNER_TEMP/core_test"
+            "$RUNNER_TEMP/core_test" | tee ci-output/core-test.log
+            g++ -std=c++17 -O2 -DVZK_HOST_TEST -Ifirmware/v3/tests/stubs firmware/v3/tests/firmware_test.cpp -o "$RUNNER_TEMP/firmware_test"
+            "$RUNNER_TEMP/firmware_test" | tee ci-output/firmware-test.log
+          fi
+          mkdir -p "$RUNNER_TEMP/vzk-build"
+          arduino-cli compile --fqbn "$FQBN" --output-dir "$RUNNER_TEMP/vzk-build" "$src" 2>&1 | tee ci-output/firmware-build.log
+          python3 - "$src" "$RUNNER_TEMP/vzk-build" <<'PY'
+          import hashlib, pathlib, re, struct, sys
+          src, build = map(pathlib.Path, sys.argv[1:])
+          app = build / 'viscometer.ino.bin'
+          pt = (build / 'viscometer.ino.partitions.bin').read_bytes()
+          parts = {}
+          for offset in range(0, len(pt) - 31, 32):
+              magic, typ, subtype, start, size, label, flags = struct.unpack_from('<HBBII16sI', pt, offset)
+              if magic != 0x50AA:
+                  break
+              parts[typ, subtype] = (start, size)
+          required = {(1,2):(0x9000,0x5000), (1,0):(0xe000,0x2000), (0,16):(0x10000,0x1e0000), (0,17):(0x1f0000,0x1e0000)}
+          if any(parts.get(k) != v for k,v in required.items()):
+              raise SystemExit('Compiled partition table differs from the agreed NVS/OTA layout')
+          data = app.read_bytes()
+          if not data or data[0] != 0xe9 or not 65536 <= len(data) <= min(parts[0,16][1],parts[0,17][1]):
+              raise SystemExit('Invalid application image or too large for OTA slots')
+          match = re.search(r'VERSION\[\]\s*=\s*"(3\.\d+\.\d+)-', (src/'config.h').read_text())
+          if not match:
+              raise SystemExit('Missing v3 version')
+          version = match.group(1)
+          out = pathlib.Path('ci-output/ota-candidate')
+          out.mkdir()
+          name = f'vzk03-{version}.bin'
+          (out/name).write_bytes(data)
+          sha = hashlib.sha256(data).hexdigest()
+          (out/'manifest.txt').write_text(f'{version}\n{len(data)}\n{sha}\n')
+          (out/'STATUS.txt').write_text('UNVALIDATED OTA CANDIDATE. Do not publish until hardware testing and explicit approval.\n')
+          print(f'{name}: {len(data)} bytes / {parts[0,16][1]} bytes, SHA-256 {sha}')
+          PY
+          echo 'Firmware compiled; OTA candidate size and partition layout checked. Hardware validation still required.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload diagnostics and candidate (never deploy)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vzk03-build-results
+          path: ci-output/
+          if-no-files-found: warn
+          retention-days: 14
