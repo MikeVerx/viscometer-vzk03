@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 45
     env:
       ESP_INDEX: https://espressif.github.io/arduino-esp32/package_esp32_index.json
-      FQBN: esp32:esp32:esp32:FlashSize=4M
+      FQBN: esp32:esp32:esp32:FlashSize=4M,PartitionScheme=min_spiffs
     steps:
       - uses: actions/checkout@v4
       - uses: arduino/setup-arduino-cli@v2
