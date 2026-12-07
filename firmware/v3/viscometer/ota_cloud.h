@@ -10,7 +10,7 @@
 #include "ota_roots.h"
 namespace OtaCloud {
 constexpr char BASE[]="https://mikeverx.github.io/viscometer-vzk03/firmware/";
-constexpr size_t SLOT=0x1e0000;
+constexpr size_t SLOT=0x1f0000;
 bool canceled(){Guard g;return otaCancel||state!=OTA_RUNNING;}
 void progress(unsigned p){Guard g;otaPct=p;}
 void otaResult(const String& message){Guard g;otaGo=false;otaCancel=false;notice=message;enter(IDLE);}

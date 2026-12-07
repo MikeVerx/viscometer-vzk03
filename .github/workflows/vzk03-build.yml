@@ -87,11 +87,11 @@ jobs:
           # Name, Type, SubType, Offset, Size, Flags
           nvs,data,nvs,0x9000,0x5000,
           otadata,data,ota,0xe000,0x2000,
-          app0,app,ota_0,0x10000,0x1e0000,
-          app1,app,ota_1,0x1f0000,0x1e0000,
+          app0,app,ota_0,0x10000,0x1f0000,
+          app1,app,ota_1,0x200000,0x1f0000,
           coredump,data,coredump,0x3f0000,0x10000,
           EOF
-          arduino-cli compile --fqbn "$FQBN" "$RUNNER_TEMP/toolchain_probe" 2>&1 | tee ci-output/probe.log
+          arduino-cli compile --fqbn "$FQBN" --build-property upload.maximum_size=2031616 "$RUNNER_TEMP/toolchain_probe" 2>&1 | tee ci-output/probe.log
           echo 'Toolchain and dependency compile passed. Probe is NOT a device firmware.' >> "$GITHUB_STEP_SUMMARY"
       - name: Build current firmware when source is present
         shell: bash
@@ -113,7 +113,7 @@ jobs:
             "$RUNNER_TEMP/firmware_test" | tee ci-output/firmware-test.log
           fi
           mkdir -p "$RUNNER_TEMP/vzk-build"
-          arduino-cli compile --fqbn "$FQBN" --output-dir "$RUNNER_TEMP/vzk-build" "$src" 2>&1 | tee ci-output/firmware-build.log
+          arduino-cli compile --fqbn "$FQBN" --build-property upload.maximum_size=2031616 --output-dir "$RUNNER_TEMP/vzk-build" "$src" 2>&1 | tee ci-output/firmware-build.log
           python3 - "$src" "$RUNNER_TEMP/vzk-build" <<'PY'
           import hashlib, pathlib, re, struct, sys
           src, build = map(pathlib.Path, sys.argv[1:])
@@ -125,7 +125,7 @@ jobs:
               if magic != 0x50AA:
                   break
               parts[typ, subtype] = (start, size)
-          required = {(1,2):(0x9000,0x5000), (1,0):(0xe000,0x2000), (0,16):(0x10000,0x1e0000), (0,17):(0x1f0000,0x1e0000)}
+          required = {(1,2):(0x9000,0x5000), (1,0):(0xe000,0x2000), (0,16):(0x10000,0x1f0000), (0,17):(0x200000,0x1f0000), (1,3):(0x3f0000,0x10000)}
           if any(parts.get(k) != v for k,v in required.items()):
               raise SystemExit('Compiled partition table differs from the agreed NVS/OTA layout')
           data = app.read_bytes()
