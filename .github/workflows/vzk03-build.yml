@@ -1,0 +1,49 @@
+name: VZK03 ESP32 build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'firmware/vzk03-3.3.0/viscometer/**'
+      - 'tools/stage_vzk03_firmware.py'
+      - '.github/workflows/vzk03-build.yml'
+  pull_request:
+    paths:
+      - 'firmware/vzk03-3.3.0/viscometer/**'
+      - 'tools/stage_vzk03_firmware.py'
+      - '.github/workflows/vzk03-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+      - name: Install Arduino CLI 1.2.2
+        shell: bash
+        run: |
+          cli_archive="$RUNNER_TEMP/arduino-cli_1.2.2_Linux_64bit.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://downloads.arduino.cc/arduino-cli/arduino-cli_1.2.2_Linux_64bit.tar.gz \
+            --output "$cli_archive"
+          printf '%s  %s\n' a5ad085d1b02fd4010df18b1bbf20453276efe6c6e2ac323baa0cac4e96a85b4 "$cli_archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/arduino-bin"
+          tar -xzf "$cli_archive" -C "$RUNNER_TEMP/arduino-bin" arduino-cli
+          echo "$RUNNER_TEMP/arduino-bin" >> "$GITHUB_PATH"
+      - name: Compile the ESP32 sketch
+        run: |
+          arduino-cli version
+          arduino-cli compile --profile esp32-dev --output-dir "${RUNNER_TEMP}/vzk03-build" \
+            firmware/vzk03-3.3.0/viscometer
+      - name: Verify the application image and record its SHA-256
+        run: |
+          python3 tools/stage_vzk03_firmware.py "${RUNNER_TEMP}/vzk03-build/viscometer.ino.bin" \
+            "${RUNNER_TEMP}/vzk03-artifact"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vzk03-3.3.0-tmc2209-esp32-dev-candidate
+          path: ${{ runner.temp }}/vzk03-artifact/
+          if-no-files-found: error
