@@ -82,6 +82,14 @@ jobs:
           }
           void loop() {}
           EOF
+          cat > "$RUNNER_TEMP/toolchain_probe/partitions.csv" <<'EOF'
+          # Name, Type, SubType, Offset, Size, Flags
+          nvs,data,nvs,0x9000,0x5000,
+          otadata,data,ota,0xe000,0x2000,
+          app0,app,ota_0,0x10000,0x1e0000,
+          app1,app,ota_1,0x1f0000,0x1e0000,
+          coredump,data,coredump,0x3f0000,0x10000,
+          EOF
           arduino-cli compile --fqbn "$FQBN" "$RUNNER_TEMP/toolchain_probe" 2>&1 | tee ci-output/probe.log
           echo 'Toolchain and dependency compile passed. Probe is NOT a device firmware.' >> "$GITHUB_STEP_SUMMARY"
       - name: Build current firmware when source is present
