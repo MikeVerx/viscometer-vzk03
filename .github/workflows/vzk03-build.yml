@@ -42,6 +42,7 @@ jobs:
             printf 'FQBN: %s\n' "$FQBN"
           } | tee ci-output/toolchain.txt
       - name: Compile dependency smoke test
+        if: hashFiles('firmware/v3/viscometer/viscometer.ino') == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -143,6 +144,22 @@ jobs:
           (out/'STATUS.txt').write_text('UNVALIDATED OTA CANDIDATE. Do not publish until hardware testing and explicit approval.\n')
           print(f'{name}: {len(data)} bytes / {parts[0,16][1]} bytes, SHA-256 {sha}')
           PY
+          mkdir -p ci-output/usb-flash
+          cp "$RUNNER_TEMP/vzk-build/viscometer.ino.bin" ci-output/usb-flash/application.bin
+          cp "$RUNNER_TEMP/vzk-build/viscometer.ino.bootloader.bin" ci-output/usb-flash/bootloader.bin
+          cp "$RUNNER_TEMP/vzk-build/viscometer.ino.partitions.bin" ci-output/usb-flash/partitions.bin
+          cp "$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.10/tools/partitions/boot_app0.bin" ci-output/usb-flash/boot_app0.bin
+          cp -a "$src" ci-output/source
+          cat > ci-output/usb-flash/README.txt <<'EOF'
+          Experimental VZK03 ESP32 build. Disconnect motor power and export reports first.
+          Save a full 4 MB backup using esptool before changing partitions.
+          First USB installation, ESP32 Dev Module 4 MB only; never erase all flash.
+          Replace COM10 with your actual port. Run from this directory (esptool v5).
+          py -m esptool --chip esp32 --port COM10 --baud 115200 write-flash --flash-mode dio --flash-size 4MB 0x1000 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 application.bin
+          NVS region 0x9000..0xdfff is outside these writes. After first boot verify scale and re-establish safe Z limits.
+          Hardware, BLE and OTA rollback not validated. Never publish this candidate as OTA until approved.
+          EOF
+          (cd ci-output/usb-flash && sha256sum *.bin > SHA256SUMS.txt)
           echo 'Firmware compiled; OTA candidate size and partition layout checked. Hardware validation still required.' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload diagnostics and candidate (never deploy)
         if: always()
