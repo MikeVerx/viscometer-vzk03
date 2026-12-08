@@ -374,7 +374,11 @@ void serialCommands(){while(Serial.available()){char c=Serial.read();if(c=='\r'|
 #include "ble_bridge.h"
 #endif
 #endif
-void networkTask(void*){for(;;){server.handleClient();
+void networkTask(void*){
+#if !defined(VZK_HOST_TEST) && VZK_ENABLE_BLE
+ startBle();
+#endif
+ for(;;){server.handleClient();
 #ifndef VZK_HOST_TEST
 #if VZK_ENABLE_BLE
  bleServiceLoop();
@@ -406,12 +410,8 @@ void setup(){
 #endif
  server.on("/",HTTP_GET,[]{if(httpAllowed()){server.sendHeader("Cache-Control","no-store");server.send_P(200,"text/html; charset=utf-8",PAGE);}});
  server.on("/api/live",HTTP_GET,[]{if(httpAllowed())live();});server.on("/api/tick",HTTP_GET,[]{if(httpAllowed())liveTick();});server.on("/api/history",HTTP_GET,[]{if(httpAllowed())hist();});server.on("/export.csv",HTTP_GET,[]{if(httpAllowed())csv();});server.on("/reference.csv",HTTP_GET,[]{if(httpAllowed())refCsv();});server.on("/api/report",HTTP_GET,[]{if(httpAllowed())reportMeta();});server.on("/trace.csv",HTTP_GET,[]{if(httpAllowed())traceCsv();});server.on("/api/control",HTTP_POST,[]{if(httpAllowed(true))command();});server.on("/wifi",HTTP_POST,[]{if(httpAllowed(true))wifiCommand();});server.onNotFound([]{server.send(404,"text/plain","Open http://192.168.4.1/ manually");});server.begin();
- #ifndef VZK_HOST_TEST
-#if VZK_ENABLE_BLE
- startBle();
-#endif
-#endif
- notice="Готов. Установите границы Z";enter(WIFI_BANNER);if(!storageOK||!liftTimer){fail("Память или таймер недоступны");}if(xTaskCreatePinnedToCore(networkTask,"vzk_web",8192,nullptr,1,nullptr,0)!=pdPASS)fail("Ошибка запуска Web");
+ notice="Готов. Установите границы Z";enter(WIFI_BANNER);if(!storageOK||!liftTimer){fail("Память или таймер недоступны");}
  Serial.printf("VZK03 %s; CAL? / STOP\n",VERSION);
+ if(xTaskCreatePinnedToCore(networkTask,"vzk_web",10240,nullptr,1,nullptr,0)!=pdPASS)fail("Ошибка запуска Web");
 }
 void loop(){if(!stateMutex){delay(100);return;}bool dirty;{Guard g;readScale();buttons();cycle();weightCycle();serialCommands();dirty=draw();}if(dirty)oled.sendBuffer();delay(1);}

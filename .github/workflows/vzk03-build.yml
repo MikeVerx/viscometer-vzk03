@@ -144,6 +144,9 @@ jobs:
           (out/'STATUS.txt').write_text('UNVALIDATED OTA CANDIDATE. Do not publish until hardware testing and explicit approval.\n')
           print(f'{name}: {len(data)} bytes / {parts[0,16][1]} bytes, SHA-256 {sha}')
           PY
+          mkdir -p ci-output/debug
+          cp "$RUNNER_TEMP/vzk-build/viscometer.ino.elf" ci-output/debug/
+          cp "$RUNNER_TEMP/vzk-build/viscometer.ino.map" ci-output/debug/
           mkdir -p ci-output/usb-flash
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.bin" ci-output/usb-flash/application.bin
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.bootloader.bin" ci-output/usb-flash/bootloader.bin

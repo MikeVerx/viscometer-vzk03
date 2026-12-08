@@ -5,6 +5,7 @@
 #include <BLEUtils.h>
 #include <BLESecurity.h>
 #include <esp_gatt_defs.h>
+#include <esp_attr.h>
 
 namespace BleBridge {
 constexpr char SERVICE[]="4a3e0300-9508-45fa-a65f-1cc89d030001";
@@ -52,13 +53,65 @@ struct ServerCallbacks:BLEServerCallbacks{
  void onDisconnect(BLEServer*) override {Lock g;++generation;input="";pending="";output="";busy=ready=false;advertise=true;}
 };
 }
-void startBle(){using namespace BleBridge;mutex=xSemaphoreCreateMutex();if(!mutex)return;
- BLEDevice::init(apName);BLESecurity::setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);BLESecurity::setCapability(ESP_IO_CAP_OUT);BLESecurity::setKeySize(16);BLESecurity::setInitEncryptionKey();BLESecurity::setRespEncryptionKey();BLESecurity::setPassKey(true,pairPin);BLESecurity::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_MITM);
- device=BLEDevice::createServer();device->setCallbacks(new ServerCallbacks());BLEService* service=device->createService(SERVICE);
- auto* stop=service->createCharacteristic(STOP,BLECharacteristic::PROPERTY_WRITE);stop->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);stop->setCallbacks(new StopCallbacks());auto* rx=service->createCharacteristic(BleBridge::RX,BLECharacteristic::PROPERTY_WRITE);tx=service->createCharacteristic(BleBridge::TX,BLECharacteristic::PROPERTY_READ);
+namespace BleBridge {
+constexpr uint32_t STARTING_MARKER = 0x565A4B42;
+constexpr uint32_t STARTUP_WINDOW_MS = 10000;
+// Retain an interrupted start across software resets without writing to NVS.
+RTC_NOINIT_ATTR uint32_t startupMarker;
+uint32_t advertisingSince = 0;
+bool started = false;
+
+const char* begin() {
+ mutex = xSemaphoreCreateMutex();
+ if (!mutex) return "mutex";
+ if (!BLEDevice::init(apName)) return "controller";
+ BLESecurity::setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);BLESecurity::setCapability(ESP_IO_CAP_OUT);BLESecurity::setKeySize(16);BLESecurity::setInitEncryptionKey();BLESecurity::setRespEncryptionKey();BLESecurity::setPassKey(true,pairPin);BLESecurity::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_MITM);
+ device = BLEDevice::createServer();
+ if (!device) return "server";
+ BLEService* service = device->createService(SERVICE);
+ if (!service) return "service";
+ auto* stop = service->createCharacteristic(STOP, BLECharacteristic::PROPERTY_WRITE);
+ auto* rx = service->createCharacteristic(BleBridge::RX, BLECharacteristic::PROPERTY_WRITE);
+ tx = service->createCharacteristic(BleBridge::TX, BLECharacteristic::PROPERTY_READ);
+ if (!stop || !rx || !tx) return "characteristics";
+ stop->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);
+ stop->setCallbacks(new StopCallbacks());
  rx->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);tx->setAccessPermissions(ESP_GATT_PERM_READ_ENC_MITM);
- rx->setCallbacks(new RxCallbacks());tx->setValue("P");service->start();auto* ad=BLEDevice::getAdvertising();ad->addServiceUUID(SERVICE);ad->setScanResponse(true);BLEDevice::startAdvertising();
+ rx->setCallbacks(new RxCallbacks());
+ tx->setValue("P");
+ if (!service->start()) return "service start";
+ device->setCallbacks(new ServerCallbacks());
+ auto* ad = BLEDevice::getAdvertising();
+ if (!ad) return "advertiser";
+ ad->addServiceUUID(SERVICE);
+ ad->setScanResponse(true);
+ return ad->start() ? nullptr : "advertising start";
 }
-void bleServiceLoop(){using namespace BleBridge;if(!mutex||!tx)return;String frame;uint32_t stamp=0,gen=0;bool adv=false;{Lock g;if(advertise){advertise=false;adv=true;}if(busy&&pending.length()){frame=pending;pending="";stamp=queuedAt;gen=generation;}}
+}
+
+void startBle() {
+ using namespace BleBridge;
+ const auto reset = esp_reset_reason();
+ if (reset != ESP_RST_POWERON && reset != ESP_RST_BROWNOUT && startupMarker == STARTING_MARKER) {
+  Serial.printf("BLE: startup skipped after reset (%d); power-cycle to retry\n", static_cast<int>(reset));
+  return;
+ }
+ startupMarker = STARTING_MARKER;
+ Serial.printf("BLE: starting; free heap=%u\n", static_cast<unsigned>(ESP.getFreeHeap()));
+ if (const char* error = begin()) {
+  startupMarker = 0;
+  Serial.printf("BLE: startup failed at %s\n", error);
+  return;
+ }
+ advertisingSince = millis();
+ started = true;
+ Serial.println("BLE: advertising requested");
+}
+void bleServiceLoop(){using namespace BleBridge;if(!started)return;
+ if (startupMarker == STARTING_MARKER && millis() - advertisingSince >= STARTUP_WINDOW_MS) {
+  startupMarker = 0;
+  Serial.println("BLE: startup window completed");
+ }
+ String frame;uint32_t stamp=0,gen=0;bool adv=false;{Lock g;if(advertise){advertise=false;adv=true;}if(busy&&pending.length()){frame=pending;pending="";stamp=queuedAt;gen=generation;}}
  if(adv)BLEDevice::startAdvertising();if(!frame.length())return;handle(frame,millis()-stamp);{Lock g;if(gen==generation){output=rpcCapture.body;header=String("R")+String(rpcCapture.status)+","+String((unsigned)rpcCapture.total)+","+String(output.length());ready=true;busy=false;tx->setValue(header);}}
 }
