@@ -28,6 +28,8 @@
 #endif
 #ifndef VZK_HOST_TEST
 #include <esp_system.h>
+#include <driver/pulse_cnt.h>
+#include <driver/gpio.h>
 #include <esp_ota_ops.h>
 #include "ota_first_boot.h"
 
@@ -81,7 +83,7 @@ constexpr unsigned MAX_SERIES=10;
 struct SeriesPoint {
  double before=NAN,after=NAN,raw=NAN,span=NAN,turnMean=NAN,estimate=NAN;
  unsigned turns=0,beforeN=0,afterN=0,rawN=0;
- bool beforeComplete=false,afterComplete=false;
+ bool beforeComplete=false,afterComplete=false,stepCounted=false;
 };
 SeriesPoint series[MAX_SERIES];
 unsigned seriesSize=0,seriesDone=0,zeroRetry=0;
@@ -232,8 +234,46 @@ bool beginRun(bool reference,unsigned runs=0){String e=runError(reference,rotorT
   }
   enter(LOWER);long d=workHeight-pos();if(d>0){if(!liftMove(1,d,AUTO_DESCENT_RPM,AUTO_MOVE)){fail("Опускание недоступно");return false;}}else beginZero();return true;}
 void startLocal(){String e=runError(false,rotorTarget);if(e.length()){notice=e;return;}enter(CUP);}
+#ifndef VZK_HOST_TEST
+pcnt_unit_handle_t rotorCounter=nullptr;
+bool rotorCounterReady=false;
+void setupRotorCounter(){
+ pcnt_unit_config_t unit{};
+ unit.high_limit=30000;unit.low_limit=-1;unit.flags.accum_count=true;
+ if(pcnt_new_unit(&unit,&rotorCounter)!=ESP_OK)return;
+ pcnt_channel_handle_t channel=nullptr;
+ pcnt_chan_config_t config{};
+ config.edge_gpio_num=ROTOR_S;config.level_gpio_num=-1;
+ config.flags.virt_level_io_level=1;
+ rotorCounterReady=pcnt_new_channel(rotorCounter,&config,&channel)==ESP_OK
+   &&pcnt_channel_set_edge_action(channel,PCNT_CHANNEL_EDGE_ACTION_INCREASE,PCNT_CHANNEL_EDGE_ACTION_HOLD)==ESP_OK
+   &&pcnt_unit_add_watch_point(rotorCounter,unit.high_limit)==ESP_OK
+   &&pcnt_unit_add_watch_point(rotorCounter,unit.low_limit)==ESP_OK
+   &&pcnt_unit_enable(rotorCounter)==ESP_OK&&pcnt_unit_start(rotorCounter)==ESP_OK;
+}
+#endif
+bool startStepCount(){
+#ifndef VZK_HOST_TEST
+ return rotorCounterReady&&gpio_input_enable((gpio_num_t)ROTOR_S)==ESP_OK&&pcnt_unit_clear_count(rotorCounter)==ESP_OK;
+#else
+ return false;
+#endif
+}
+uint64_t rotationPulse(unsigned elapsed,uint32_t hz){
+#ifndef VZK_HOST_TEST
+ if(series[seriesDone].stepCounted){
+   int count;
+   if(pcnt_unit_get_count(rotorCounter,&count)==ESP_OK&&count>=0&&(count>0||elapsed<200))return count;
+   // Avoid mixing counted and estimated coordinates within a trace.
+   series[seriesDone].stepCounted=false;
+   rotation=RevolutionDiagnostics::Accumulator(STEPS_PER_REV,max(1UL,(unsigned long)hz/5));
+ }
+#endif
+ return uint64_t(elapsed)*hz/1000;
+}
 void startPoint(){pointStats.clear();secondStats.clear();blockStats.clear();low=high=NAN;secondSlot=0;missingBlock=false;deltaGrams=NAN;usedSeq=sampleSeq;
  if(seriesActive){
+   series[seriesDone].stepCounted=startStepCount();
    const uint32_t hz=lroundf(rotorActual*STEPS_PER_REV/60.0f);
    rotation=RevolutionDiagnostics::Accumulator(STEPS_PER_REV,max(1UL,(unsigned long)hz/5));
  }
@@ -347,7 +387,7 @@ void cycle(){
     if(sample(pointStats)){
       if(seriesActive){
         const uint32_t hz=lroundf(rotorActual*STEPS_PER_REV/60.0f);
-        rotation.sample(uint64_t(elapsed)*hz/1000,raw);
+        rotation.sample(rotationPulse(elapsed,hz),raw);
       }
       secondStats.push(raw);RawSample r={(int32_t)raw,(uint16_t)elapsed,(uint8_t)pointIndex,0};if(refRun){if(rawCount<rawCapacity)refSamples[rawCount++]=r;else rawTruncated=true;}else{if(measureRawCount<15*90)measureSamples[measureRawCount++]=r;}}return;}
 
@@ -408,7 +448,7 @@ String numeric(double v){return isfinite(v)?String(v,6):String("null");}
 String quoted(const String& v){String s="\"";for(unsigned i=0;i<v.length();i++){char c=v[i];if(c=='"'||c=='\\')s+='\\';if((unsigned char)c>=32)s+=c;}s+='"';return s;}
 String jsonBool(bool b){return b?"true":"false";}
 void live(){String s;{
- Guard g;s.reserve(2480);s="{\"firmwareVersion\":"+quoted(VERSION)+",\"hardwareVariant\":"+quoted(OTA_HARDWARE)+",\"otaVerified\":false,\"otaLegacy\":"+jsonBool(otaLegacySupported())+",\"finiteJogTicket\":"+String(finiteJogTicket.next)+",\"finiteSetupJog\":true,\"setupTop\":"+(homed?String("0"):String("null"))+",\"setupBottom\":"+(setupLowerKnown?String(setupLowerAt):String("null"))+",\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
+ Guard g;s.reserve(2480);s="{\"firmwareVersion\":"+quoted(VERSION)+",\"otaBle\":"+jsonBool(otaBleSupported())+",\"hardwareVariant\":"+quoted(OTA_HARDWARE)+",\"otaVerified\":false,\"otaLegacy\":"+jsonBool(otaLegacySupported())+",\"finiteJogTicket\":"+String(finiteJogTicket.next)+",\"finiteSetupJog\":true,\"setupTop\":"+(homed?String("0"):String("null"))+",\"setupBottom\":"+(setupLowerKnown?String(setupLowerAt):String("null"))+",\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
  ",\"rotor\":"+numeric(rotorActual)+",\"lift\":"+numeric(moving()?moveRate*60.0/STEPS_PER_REV:0)+",\"mass\":"+numeric(scaleFresh()?displayMass:NAN)+",\"delta_g\":"+numeric(deltaGrams)+",\"viscosity\":"+numeric(result)+",\"raw\":"+String(raw)+",\"scaleFresh\":"+jsonBool(scaleFresh())+
  ",\"homed\":"+jsonBool(homed)+",\"heightValid\":"+jsonBool(heightValid)+",\"bounds\":"+jsonBool(boundsReady())+",\"settingLower\":"+jsonBool(settingLower)+",\"position\":"+String(pos())+",\"height\":"+String(workHeight)+",\"moving\":"+jsonBool(moving())+
  ",\"fluidValid\":"+jsonBool(fluidValid)+",\"qualityWarnings\":"+String(fluidWarnings)+",\"reverse\":"+jsonBool(reverseRotor)+",\"refVisc\":"+numeric(refVisc)+",\"refTemp\":"+numeric(refTemp)+",\"target\":"+numeric(rotorTarget)+",\"testRPM\":"+numeric(testRPM)+",\"setupRPM\":"+numeric(setupRPM)+",\"workRPM\":"+numeric(workRPM)+",\"measurementTemp\":"+numeric(measurementTemp)+",\"count\":"+String(count)+",\"point\":"+String(pointIndex+1)+",\"refRun\":"+jsonBool(refRun)+",\"pointCount\":"+String(pointCount)+",\"refCount\":"+String(refCount)+",\"rawCount\":"+String((unsigned)rawCount)+",\"rawComplete\":"+jsonBool(rawComplete)+",\"sampleN\":"+String(pointStats.n)+",\"settle\":"+String(settleMs/1000)+",\"duration\":"+String(measureMs/1000)+",\"measurementDuration\":"+String(SAMPLE_MEASUREMENT_MS/1000)+",\"calLo\":"+numeric(fluidValid?fluid.lo:NAN)+",\"calHi\":"+numeric(fluidValid?fluid.hi:NAN)+",\"calResidual\":"+numeric(fluidValid?fluid.residual:NAN)+",\"calRef\":"+numeric(fluidValid?fluid.ref:NAN)+",\"calTemp\":"+numeric(fluidValid?fluid.temp:NAN)+",\"scaleFactor\":"+String((double)scaleFactor,10)+",\"scaleOffset\":"+String(scaleOffset)+",\"elapsed\":"+String(millis()-stateAt)+",\"speeds\":[";
@@ -439,7 +479,7 @@ String seriesReport(){
    json+=String("{\"before\":")+numeric(p.before)+",\"after\":"+numeric(p.after)
     +",\"shift\":"+numeric(p.after-p.before)+",\"raw\":"+numeric(p.raw)
     +",\"span\":"+numeric(p.span)+",\"turnMean\":"+numeric(p.turnMean)
-    +",\"turns\":"+String(p.turns)+",\"estimate\":"+numeric(p.estimate)
+    +",\"turns\":"+String(p.turns)+",\"stepCounted\":"+jsonBool(p.stepCounted)+",\"estimate\":"+numeric(p.estimate)
     +",\"beforeN\":"+String(p.beforeN)+",\"afterN\":"+String(p.afterN)+",\"rawN\":"+String(p.rawN)
     +",\"beforeComplete\":"+jsonBool(p.beforeComplete)+",\"afterComplete\":"+jsonBool(p.afterComplete)+"}";
  }
@@ -470,9 +510,16 @@ String refStart(){float p[MAX_POINTS];unsigned n;double v,t,st,dur;if(!parseSpee
  RawSample* buf=(RawSample*)malloc(cap*sizeof(RawSample));if(!buf){cap=min(cap,(size_t)1000);buf=(RawSample*)malloc(cap*sizeof(RawSample));}if(!buf)return "Мало памяти даже для диагностического буфера";
  free(refSamples);refSamples=buf;rawCapacity=cap;rawCount=0;rawComplete=false;rawTruncated=false;refCount=0;pointCount=n;for(unsigned i=0;i<n;++i)speeds[i]=p[i];refVisc=v;refTemp=t;settleMs=(uint32_t)st*1000;measureMs=(uint32_t)dur*1000;
  return beginRun(true)?String(""):notice;}
+#ifndef VZK_HOST_TEST
+#include "ota_ble.h"
+#endif
 String executeCommand(){String a=apiArg("action");double v;uint32_t token;
+#ifndef VZK_HOST_TEST
+ if(a.startsWith("bleOta"))return OtaBle::command(a);
+#endif
  if(state==OTA_RUNNING){if(a=="stop")otaCancel=true;return "OTA выполняется";}
  if(a=="stop"){weightCapture=false;abortRun();return "";}
+ if(state==OTA_CONFIRM)return "Ожидается подтверждение OTA";
 #ifndef VZK_HOST_TEST
  if(otaBootMotionLocked.load())return "OTA: самопроверка; движение заблокировано";
 #endif
@@ -558,6 +605,7 @@ void networkTask(void*){
  if(otaBootMotionLocked.load()&&BleBridge::started&&millis()-BleBridge::advertisingSince>=BleBridge::STARTUP_WINDOW_MS)
   otaBootTransportReady.store(true);
 #endif
+ OtaBle::service();
  otaServiceLoop();
 #endif
  vTaskDelay(1);}}
@@ -575,6 +623,7 @@ void setup(){
  Serial.begin(115200);digitalWrite(ROTOR_E,HIGH);digitalWrite(LIFT_E,HIGH);pinMode(ROTOR_E,OUTPUT);pinMode(LIFT_E,OUTPUT);for(int p:{ROTOR_S,ROTOR_D,LIFT_S,LIFT_D}){digitalWrite(p,LOW);pinMode(p,OUTPUT);}pinMode(ENDSTOP,INPUT);for(auto&k:keys)pinMode(k.pin,INPUT_PULLUP);
 #ifndef VZK_HOST_TEST
  beginOtaBootCheck();
+ setupRotorCounter();
 #endif
  stateMutex=xSemaphoreCreateMutex();if(!stateMutex){Serial.println("Mutex failed");return;}
 #ifndef VZK_HOST_TEST

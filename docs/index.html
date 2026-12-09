@@ -32,7 +32,7 @@
 <script>
 'use strict';const $=id=>document.getElementById(id);let initial=true,lastCount=-1,lastState=null,pollBusy=false,held=null,lastJog=null,serial=Date.now()>>>0,settingsPending=Promise.resolve();
 // Device transport: same API for the built-in HTTP page and the GitHub Pages client.
-const nativeFetch=window.fetch.bind(window), hosted=location.protocol==='https:'||location.protocol==='file:';
+const nativeFetch=window.fetch.bind(window), hosted=location.protocol==='https:'||location.protocol==='file:'||['localhost','127.0.0.1'].includes(location.hostname);
 const SERVICE='4a3e0300-9508-45fa-a65f-1cc89d030001',RX='4a3e0300-9508-45fa-a65f-1cc89d030002',TX='4a3e0300-9508-45fa-a65f-1cc89d030003',STOP_UUID='4a3e0300-9508-45fa-a65f-1cc89d030004';
 let bleDevice=null,bleRX=null,bleTX=null,bleStop=null,stopPending=false,bleQueue=Promise.resolve(),bleChunk=240,bleEpoch=0,bleJogTail=null;
 const encoder=new TextEncoder(),decoder=new TextDecoder();
@@ -50,7 +50,15 @@ async function blePage(frame,signal,epoch,opt){
  const continuingJog=opt.jog&&!opt.jogStart&&bleJogTail===opt.jog;
  bleJogTail=null;
  checkFrame();if(!continuingJog)await bleWrite('!');
- for(let i=0;i<frame.length;i+=19){checkFrame();await bleWrite('+'+frame.slice(i,i+19));}
+ let width=opt.wire?.wide||19;
+ for(let i=0;i<frame.length;){
+  checkFrame();
+  try{await bleWrite('+'+frame.slice(i,i+width));i+=width;}
+  catch(error){
+   if(width===19)throw error;
+   opt.wire.wide=width=19;checkFrame();await bleWrite('!');i=0;
+  }
+ }
  checkFrame();
  if(opt.jogStart)opt.jog.started=true;
  await bleWrite('=');
@@ -241,7 +249,7 @@ function seriesReportHtml(series){
  const mean=estimates.length?estimates.reduce((a,b)=>a+b,0)/estimates.length:null;
  const span=estimates.length>1?Math.max(...estimates)-Math.min(...estimates):null;
  const rows=series.points.map((p,i)=>[i+1,fmt(p.before,1),fmt(p.after,1),fmt(p.shift,1),
-  fmt(p.raw,1),fmt(p.span,1),fmt(p.turnMean,1),p.turns,p.beforeN+' / '+p.afterN+' / '+p.rawN,
+  fmt(p.raw,1),fmt(p.span,1),fmt(p.turnMean,1),p.turns+' · '+(p.stepCounted?'по STEP':'по времени'),p.beforeN+' / '+p.afterN+' / '+p.rawN,
   fmt(p.estimate,2),!p.beforeComplete||!p.afterComplete?'Неполный ноль':p.shift!==0?'Нули разошлись':'']);
  return '<h2>Экспериментальная серия</h2><p>'+estimates.length+'/'+series.requested+' пригодных · среднее '+fmt(mean,2)+
   ' мПа·с · размах оценок '+fmt(span,2)+' мПа·с.</p>'+
@@ -254,7 +262,7 @@ function makeReport(m,h,ref,meas){const historyRows=csvRows(h),rp=historyRows.sl
 }
 $('report').onclick=async()=>{if(reportBusy||traceBusy||held)return;reportBusy=true;$('report').disabled=true;text('reportStatus','Сбор отчёта…');try{const m=await readFile('/api/report',true);const h=await readFile('/export.csv');const ref=m.ref?.finished?await readFile('/trace.csv?type=reference'):'';const meas=m.measure?.finished?await readFile('/trace.csv?type=measurement'):'';const end=await readFile('/api/report',true);if(JSON.stringify(m)!==JSON.stringify(end))throw Error('Настройки или цикл изменились во время выгрузки. Повторите после остановки.');const html=makeReport(m,h,ref,meas);const url=URL.createObjectURL(new Blob([html],{type:'text/html;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='VZK03_report.html';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);text('reportStatus','Отчёт сформирован. Если окно входа Wi-Fi не скачивает файлы, откройте 192.168.4.1 в обычном браузере.');}catch(e){text('reportStatus',e.message);}finally{reportBusy=false;$('report').disabled=false;}};
 let fullAt=0;async function fetchSnapshot(signal){if(!hosted||!lastState||initial||finiteNeedsSnapshot||Date.now()-fullAt>20000){const r=await deviceFetch('/api/live',{cache:'no-store',signal});if(!r.ok)throw Error();fullAt=Date.now();return r.json();}const r=await deviceFetch('/api/tick?ota=1',{cache:'no-store',signal});if(!r.ok)throw Error();const a=await r.json();if(!Array.isArray(a)||(a.length!==26&&a.length!==27))throw Error('Некорректная телеметрия');const d=lastState;if(a[0]!==d.state||a[1]!==d.notice||a[2]!==d.error||a[14]!==d.count||a[15]!==d.refCount||a[16]!==d.point||Boolean(a[20])!==d.fluidValid||Boolean(a[21])!==d.bounds||a[22]!==d.refRunId||a[23]!==d.measureRunId||a[11]<d.uptimeMs){const f=await deviceFetch('/api/live',{cache:'no-store',signal});if(!f.ok)throw Error();fullAt=Date.now();return f.json();}return {...d,rotor:a[3],lift:a[4],mass:a[5],delta_g:a[6],viscosity:a[7],raw:a[8],position:a[9],elapsed:a[10],uptimeMs:a[11],scaleFresh:!!a[12],moving:!!a[13],sampleN:a[17],measureSeconds:a[18],otaPct:a[19],returnMs:a[24],peakLiftRPM:a[25],wifiConnected:a.length===27?a[26]===1:d.wifiConnected};}
-async function poll(){if(pollBusy||held||traceBusy||reportBusy||document.hidden||(hosted&&!bleConnected()))return;pollBusy=true;const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),hosted?10000:2500);try{const completedJog=lastJog?.released?lastJog:null,refreshFinite=finiteNeedsSnapshot;let d=await fetchSnapshot(controller.signal);if(refreshFinite)finiteNeedsSnapshot=false;observeJog(completedJog,d);failedPolls=0;lastGood=Date.now();otaStateAt=performance.now();if(lastUptime!==null&&Number.isFinite(d.uptimeMs)&&d.uptimeMs<lastUptime){initial=true;lastCount=-1;shownRef=shownMeasure=0;refSignature='';}if(Number.isFinite(d.uptimeMs))lastUptime=d.uptimeMs;lastState=d;finiteSnapshotEpoch=bleEpoch;renderFiniteJog(d);renderOta();if(hosted&&d.hardwareVariant)refreshOtaManifest();if(d.refRunId&&d.refRunId!==shownRef&&!d.refFinished)text('refTrace','Сбор нового сигнала…');if(d.measureRunId&&d.measureRunId!==shownMeasure&&!d.measureFinished)text('measureTrace','Сбор нового сигнала…');const status=$('status');status.classList.toggle('error',Boolean(d.error));status.textContent=(states[d.state]??d.state)+(d.state==='ota_running'?' · '+d.otaPct+'%':'')+(d.error?' · '+d.error:d.notice&&d.notice!==(states[d.state]??d.state)?' · '+d.notice:'');
+async function poll(){if(pollBusy||held||traceBusy||reportBusy||otaBusy||document.hidden||(hosted&&!bleConnected()))return;pollBusy=true;const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),hosted?10000:2500);try{const completedJog=lastJog?.released?lastJog:null,refreshFinite=finiteNeedsSnapshot;let d=await fetchSnapshot(controller.signal);if(refreshFinite)finiteNeedsSnapshot=false;observeJog(completedJog,d);failedPolls=0;lastGood=Date.now();otaStateAt=performance.now();if(lastUptime!==null&&Number.isFinite(d.uptimeMs)&&d.uptimeMs<lastUptime){initial=true;lastCount=-1;shownRef=shownMeasure=0;refSignature='';}if(Number.isFinite(d.uptimeMs))lastUptime=d.uptimeMs;lastState=d;finiteSnapshotEpoch=bleEpoch;renderFiniteJog(d);renderOta();if(hosted&&d.hardwareVariant)refreshOtaManifest();if(d.refRunId&&d.refRunId!==shownRef&&!d.refFinished)text('refTrace','Сбор нового сигнала…');if(d.measureRunId&&d.measureRunId!==shownMeasure&&!d.measureFinished)text('measureTrace','Сбор нового сигнала…');const status=$('status');status.classList.toggle('error',Boolean(d.error));status.textContent=(states[d.state]??d.state)+(d.state==='ota_running'?' · '+d.otaPct+'%':'')+(d.error?' · '+d.error:d.notice&&d.notice!==(states[d.state]??d.state)?' · '+d.notice:'');
 for(const [id,val] of [['mass',d.scaleFresh?fmt(d.mass):'—'],['rotor',fmt(d.rotor,1)],['lift',fmt(d.lift,1)],['raw',d.scaleFresh?d.raw:'—'],['delta',fmt(d.delta_g,4)],['vis',fmt(d.viscosity,1)],['measureMass',d.scaleFresh?fmt(d.mass):'—'],['measureRPM',fmt(d.rotor,1)],['calRPM',fmt(d.rotor,1)],['sampleN',d.sampleN],['calDelta',fmt(d.delta_g,4)],['scaleFactor',fmt(d.scaleFactor,8)],['scaleOffset',d.scaleOffset]])text(id,val);
 const measuring=!d.refRun&&['lower','zero','ramp','settle','measure','return'].includes(d.state);$('start').disabled=d.state!=='idle'||d.moving;
 text('measureStatus',measuring?(states[d.state]??d.state)+(d.state==='measure'?' · '+Math.min(10,Math.floor(d.elapsed/1000))+'/10 с':''):(d.measureFinished?(d.measureReason||'Промер завершён'):'Ожидание запуска'));
@@ -288,7 +296,7 @@ function parseOtaManifest(content){
  const [version,size,sha,hardware]=fields,bytes=Number(size);
  if(otaVersion(version)===null||!/^\d+$/.test(size)||bytes<65536||bytes>0x1f0000||
     !/^[a-f0-9]{64}$/.test(sha)||!/^[a-z0-9-]{1,48}$/.test(hardware))return null;
- return {version,hardware};
+ return {version,hardware,bytes,sha};
 }
 function otaAvailability(device,release,context){
  if(!context.connected||!context.fresh)return 'Нет свежей связи с прибором';
@@ -300,15 +308,15 @@ function otaAvailability(device,release,context){
  const published=otaVersion(release.version);
  if(published===null)return 'Манифест обновления недействителен';
  if(published<=otaVersion(device.firmwareVersion,true))return 'Более новой версии нет';
- if(device.otaVerified!==true)return 'OTA недоступно: проверка подписи и отката не подтверждена';
+ if(device.otaBle!==true&&device.otaVerified!==true)return 'OTA недоступно: проверка подписи и отката не подтверждена';
  if(context.busy||device.state!=='idle'||device.moving!==false||device.rotor!==0||device.bounds!==true||device.position!==0)
   return 'Остановите прибор и поднимите головку в Set Up';
- if(device.wifiConnected!==true)return 'Подключите прибор к Wi-Fi с интернетом';
+ if(device.otaBle!==true&&device.wifiConnected!==true)return 'Подключите прибор к Wi-Fi с интернетом';
  return '';
 }
 function currentOtaStatus(){
  const now=performance.now();
- return otaAvailability(lastState,now-otaManifestAt<OTA_MANIFEST_TTL?otaManifest:null,{
+ return otaAvailability(lastState,now-otaManifestAt<OTA_MANIFEST_TTL&&otaManifestBase===otaReleaseBase(lastState)?otaManifest:null,{
   connected:hosted&&bleConnected()&&finiteSnapshotEpoch===bleEpoch,
   fresh:!document.hidden&&now-otaStateAt<OTA_STATE_TTL,
   busy:!!held||stopPending||traceBusy||reportBusy||finitePending||finiteNeedsSnapshot
@@ -330,15 +338,75 @@ function renderOta(){
  const expires=Math.min(...[otaStateAt+OTA_STATE_TTL,otaManifestAt+OTA_MANIFEST_TTL].filter(t=>t>now));
  if(Number.isFinite(expires))otaRenderTimer=setTimeout(renderOta,Math.ceil(expires-now)+1);
 }
+function otaReleaseBase(device){return device?.otaBle===true?
+ './firmware/signed/'+encodeURIComponent(device.hardwareVariant)+'/':'./firmware/';}
+let otaManifestBase='';
 function refreshOtaManifest(force=false){
  if(otaManifestRequest)return otaManifestRequest;
- if(!force&&performance.now()-otaManifestAt<OTA_MANIFEST_TTL)return Promise.resolve();
+ const base=otaReleaseBase(lastState);
+ if(!force&&base===otaManifestBase&&performance.now()-otaManifestAt<OTA_MANIFEST_TTL)return Promise.resolve();
  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),5000);
- otaManifestRequest=nativeFetch('./firmware/manifest.txt',{cache:'no-store',signal:controller.signal})
+ otaManifestRequest=nativeFetch(base+'manifest.txt',{cache:'no-store',signal:controller.signal})
   .then(async r=>r.ok?parseOtaManifest(await r.text()):null).catch(()=>null)
-  .then(entry=>{otaManifest=entry;otaManifestAt=performance.now();})
+  .then(entry=>{otaManifest=entry;otaManifestBase=base;otaManifestAt=performance.now();})
   .finally(()=>{clearTimeout(timer);otaManifestRequest=null;renderOta();});
  return otaManifestRequest;
+}
+const otaHex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+async function transmitBleUpdate(device,release){
+ const epoch=bleEpoch,base=otaReleaseBase(device);
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),45000);
+ async function fetchBytes(file,limit){
+  const response=await nativeFetch(base+file,{cache:'no-store',signal:controller.signal,redirect:'error'});
+  if(!response.ok)throw Error('Файл обновления недоступен');
+  const bytes=new Uint8Array(await response.arrayBuffer());
+  if(!bytes.length||bytes.length>limit)throw Error('Неверная длина файла обновления');
+  return bytes;
+ }
+ let files;
+ try{
+  files=await Promise.all([fetchBytes('manifest.txt',200),fetchBytes('manifest.sig',72),
+   fetchBytes('vzk03-'+release.version+'.bin',release.bytes)]);
+ }finally{clearTimeout(timer);}
+ const [manifest,signature,image]=files;
+ if(image.length!==release.bytes||otaHex(new Uint8Array(await crypto.subtle.digest('SHA-256',image)))!==release.sha)
+  throw Error('Размер или SHA-256 файла не совпадает с манифестом');
+ checkSignal(undefined,epoch);
+ const snapshot=await deviceFetch('/api/live',{cache:'no-store'});
+ if(!snapshot.ok)throw Error('Нет свежей связи с прибором');
+ const current=await snapshot.json();
+ const reason=otaAvailability(current,release,{connected:bleConnected(),fresh:true,busy:false});
+ if(reason||current.otaBle!==true)throw Error(reason||'BLE OTA недоступно');
+ const wire={wide:128};
+ async function send(action,extra={}){
+  checkSignal(undefined,epoch);
+  return deviceFetch('/api/control',{method:'POST',body:new URLSearchParams({action,...extra}),wire});
+ }
+ async function requireOK(action,extra){
+  const response=await send(action,extra);
+  if(!response.ok)throw Error(await response.text());
+ }
+ await requireOK('bleOtaStart',{manifest:otaHex(manifest),signature:otaHex(signature)});
+ try{
+  text('status','Подтвердите обновление кнопкой OK на приборе.');
+  const deadline=Date.now()+60000;
+  while(true){
+   const response=await send('bleOtaStatus');
+   if(response.ok)break;
+   const reason=await response.text();
+   if(reason!=='Ожидание OK на приборе'||Date.now()>=deadline)throw Error(reason);
+   await nap(800);
+  }
+  for(let position=0;position<image.length;position+=320){
+   await requireOK('bleOtaChunk',{position,value:otaHex(image.subarray(position,position+320))});
+   text('otaInfo','Передача по Bluetooth · '+Math.floor(100*Math.min(position+320,image.length)/image.length)+'%');
+  }
+  await requireOK('bleOtaFinish');
+  text('status','Образ проверен. Дождитесь перезагрузки и подключитесь заново.');
+ }catch(error){
+  if(epoch===bleEpoch&&bleDevice?.gatt.connected)bleDevice.gatt.disconnect();
+  throw error;
+ }
 }
 async function startOta(){
  if(otaBusy||currentOtaStatus())return;
@@ -348,8 +416,9 @@ async function startOta(){
   if(currentOtaStatus())return;
   if(!confirm('Сохраните отчёт. Начать обновление до '+otaManifest.version+'? Затем нажмите OK на приборе.'))return;
   if(currentOtaStatus())return;
+  if(typeof lastState!=='undefined'&&lastState?.otaBle===true){await transmitBleUpdate(lastState,otaManifest);return;}
   if(await request('ota'))text('status','Подтвердите физической кнопкой OK на приборе.');
- }finally{otaBusy=false;renderOta();}
+ }catch(error){text('cmdError',error.message);}finally{otaBusy=false;renderOta();}
 }
 $('otaTop').onclick=$('ota').onclick=startOta;
 document.addEventListener('visibilitychange',renderOta);

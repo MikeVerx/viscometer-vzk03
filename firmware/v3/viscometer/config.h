@@ -18,7 +18,20 @@ constexpr bool HOLD_LIFT=true;
 constexpr long DEFAULT_SCALE_OFFSET=1218902L;
 constexpr float DEFAULT_SCALE_FACTOR=28333.0703125f;
 constexpr unsigned MAX_POINTS=16;
-constexpr char VERSION[]="3.3.8-TMC2209-SETUP-JOG-OTA-TRANSITION";
+constexpr char VERSION[]="3.3.9-TMC2209-SERIES-BLE";
 constexpr char OTA_HARDWARE[]="vzk03-esp32-tmc2209-4m";
 // Temporary, operator-confirmed HTTPS channel. It verifies a checksum, not a signature.
-constexpr bool otaLegacySupported(){return true;}
+constexpr bool otaLegacySupported(){return false;}
+#if __has_include("ota_release_public_key.h")
+#include "ota_release_public_key.h"
+#define VZK_OTA_RELEASE_KEY 1
+#else
+#define VZK_OTA_RELEASE_KEY 0
+#endif
+constexpr bool otaBleSupported(){
+#if defined(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE) && CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+ return VZK_OTA_RELEASE_KEY==1;
+#else
+ return false;
+#endif
+}

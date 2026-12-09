@@ -4,10 +4,14 @@ on:
   push:
     paths:
       - 'firmware/v3/**'
+      - 'docs/index.html'
+      - 'tests/**'
       - '.github/workflows/vzk03-build.yml'
   pull_request:
     paths:
       - 'firmware/v3/**'
+      - 'docs/index.html'
+      - 'tests/**'
       - '.github/workflows/vzk03-build.yml'
 
 permissions:
@@ -19,6 +23,7 @@ jobs:
     timeout-minutes: 45
     env:
       ESP_INDEX: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      VZK03_OTA_PUBLIC_KEY_DER_B64: ${{ vars.VZK03_OTA_PUBLIC_KEY_DER_B64 }}
       FQBN: esp32:esp32:esp32:FlashSize=4M,PartitionScheme=min_spiffs
     steps:
       - uses: actions/checkout@v4
@@ -114,7 +119,19 @@ jobs:
           fi
           g++ -std=c++17 -Wall -Wextra -Werror firmware/v3/finite_jog_test.cpp -o "$RUNNER_TEMP/finite_jog_test"
           "$RUNNER_TEMP/finite_jog_test" | tee ci-output/finite-jog-test.log
-          node tests/ble-jog.mjs | tee ci-output/web-test.log
+          node --test tests/*.mjs firmware/v3/auto_descent_test.mjs | tee ci-output/web-test.log
+          g++ -std=c++17 -Wall -Wextra -Werror firmware/v3/revolution_diagnostics_test.cpp -o "$RUNNER_TEMP/revolution_test"
+          "$RUNNER_TEMP/revolution_test"
+          python3 - "$src" <<'PY'
+          import base64, os, pathlib, sys
+          encoded = os.environ.get('VZK03_OTA_PUBLIC_KEY_DER_B64', '')
+          if encoded:
+              key = base64.b64decode(encoded, validate=True)
+              if len(key) != 91:
+                  raise SystemExit('Expected 91-byte ECDSA P-256 DER SubjectPublicKeyInfo')
+              header = pathlib.Path(sys.argv[1]) / 'ota_release_public_key.h'
+              header.write_text('constexpr uint8_t OTA_RELEASE_PUBLIC_KEY[]={'+','.join(map(str,key))+'};\n')
+          PY
           mkdir -p "$RUNNER_TEMP/vzk-build"
           arduino-cli compile --fqbn "$FQBN" --build-property upload.maximum_size=2031616 --output-dir "$RUNNER_TEMP/vzk-build" "$src" 2>&1 | tee ci-output/firmware-build.log
           python3 - "$src" "$RUNNER_TEMP/vzk-build" <<'PY'
@@ -158,6 +175,9 @@ jobs:
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.bootloader.bin" ci-output/usb-flash/bootloader.bin
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.partitions.bin" ci-output/usb-flash/partitions.bin
           cp "$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.10/tools/partitions/boot_app0.bin" ci-output/usb-flash/boot_app0.bin
+          mkdir -p ci-output/usb-flash/web
+          cp docs/index.html ci-output/usb-flash/web/
+          cp firmware/v3/USB_INSTALL_RU.md ci-output/usb-flash/
           mkdir -p ci-output/source
           cp -a "$src" ci-output/source/
           test -f ci-output/source/viscometer/viscometer.ino
@@ -168,6 +188,8 @@ jobs:
           Replace COM10 with your actual port. Run from this directory (esptool v5).
           py -m esptool --chip esp32 --port COM10 --baud 115200 write-flash --flash-mode dio --flash-size 4MB 0x1000 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 application.bin
           NVS region 0x9000..0xdfff is outside these writes. After first boot verify scale and re-establish safe Z limits.
+          Signed BLE requires the owner public key in the USB image.
+          See USB_INSTALL_RU.md for serving the bundled web app.
           Hardware, BLE and OTA rollback not validated. Never publish this candidate as OTA until approved.
           EOF
           (cd ci-output/usb-flash && sha256sum *.bin > SHA256SUMS.txt)
