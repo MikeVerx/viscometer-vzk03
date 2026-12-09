@@ -1,0 +1,100 @@
+// Run from the repository with Node.js: node tests/ble-jog.mjs
+// Exercise the actual page logic with deterministic GATT latency and the firmware's 700 ms lease.
+
+async function simulate(src,event,latency){
+ let now=0,sequence=0,events=[],pending='',header='',response='',reading='',deadline=0;
+ let connected=true;let motion=false,starts=0,stops=0,keeps=0,commands=[];
+ const setTimeout=(fn,delay)=>{const id=++sequence;events.push({id,fn,at:now+delay});return id;};
+ const clearTimeout=id=>{events=events.filter(e=>e.id!==id);};
+ const nap=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ const element=()=>({listeners:{},classList:{add(){},remove(){}},setPointerCapture(){},addEventListener(n,f){this.listeners[n]=f;}});
+ const controls={up:element(),down:element(),cmdError:element()};
+ const $=id=>controls[id];
+ const window=element(),document=element();
+ const performance={now:()=>now};
+ const nativeFetch=()=>{throw Error('Unexpected HTTP');},hosted=true;
+ let held=null,serial=0,settingsPending=Promise.resolve(),traceBusy=false,reportBusy=false;
+ const text=()=>{};let initial,lastCount,shownRef,shownMeasure;
+ class URL{
+  constructor(path){this.pathname=path;this.searchParams=new URLSearchParams();}
+ }
+ class URLSearchParams{
+  constructor(input={}){this.map=new Map(input instanceof URLSearchParams?input.map:Object.entries(input));}
+  set(k,v){this.map.set(k,v);}
+  get(k){return this.map.get(k);}
+  get size(){return this.map.size;}
+  [Symbol.iterator](){return this.map[Symbol.iterator]();}
+  toString(){return [...this].map(x=>x.join('=')).join('&');}
+ }
+ class AbortController{signal={aborted:false};abort(){this.signal.aborted=true;}}
+ class TextEncoder{encode(s){return Uint8Array.from([...s].map(c=>c.charCodeAt(0)));}}
+ class TextDecoder{decode(bytes){return String.fromCharCode(...bytes);}}
+ class Response{constructor(data,{status}){this.data=data;this.status=status;this.ok=status===200;}async text(){return String.fromCharCode(...this.data);}}
+ const write=async encoded=>{
+  await nap(latency);if(!connected)throw Error('Disconnected');
+  const s=String.fromCharCode(...encoded);
+  if(s==='!'){pending='';reading='P';return;}
+  if(s.startsWith('+')){pending+=s.slice(1);return;}
+  if(s==='='){
+   const params=Object.fromEntries(pending.split('?')[1].split('&').map(x=>x.split('=')));
+   const action=params.action;commands.push([now,action]);let ok=true;
+   if(action==='jogStart'){starts++;motion=true;deadline=now+700;}
+   if(action==='jogKeep'){ok=motion&&now<deadline;if(ok){keeps++;deadline=now+700;}}
+   if(action==='jogStop'){stops++;motion=false;}
+   response=ok?'OK':'expired';header='R'+(ok?'200':'409')+','+response.length+','+response.length;reading=header;return;
+  }
+  if(s==='?'){reading=header;return;}
+  if(s.startsWith('?')){const [off,n]=s.slice(1).split(',').map(Number);reading=response.slice(off,off+n);}
+ };
+ const read=async()=>{await nap(latency);if(!connected)throw Error('Disconnected');const b=new TextEncoder().encode(reading);return {buffer:b.buffer,byteOffset:0,byteLength:b.length};};
+ evalSource();
+ function evalSource(){
+  const ble=src.slice(src.indexOf("let bleDevice="),src.indexOf("function downloadText"));
+  const req=src.split("\n").find(l=>l.startsWith("async function request("));
+  const jog=src.slice(src.indexOf("function release()"),src.indexOf("function buildSpeeds"));
+  return eval(ble.replace(/const nap=.*?;\n/,'')+req+'\n'+jog+`
+    bleDevice={gatt:{connected:true,disconnect(){if(this.connected){this.connected=false;connected=false;onBleDisconnect();}}}};
+    bleRX={writeValueWithResponse:write};bleTX={readValue:read};
+    setTimeout(()=>controls.up.listeners.pointerdown({isPrimary:true,button:0,pointerType:'mouse',pointerId:7,preventDefault(){}}),0);
+    if(event==='early')setTimeout(()=>window.listeners.blur(),180);
+    else setTimeout(()=>{
+      if(event==='disconnect')bleDevice.gatt.disconnect();
+      else if(event==='blur')window.listeners.blur();
+      else if(event==='capture')controls.up.listeners.lostpointercapture({pointerId:7});
+      else (window.listeners.pointerup||controls.up.listeners.pointerup)({pointerId:7});
+    },2850);
+    if(event==='disconnect')setTimeout(()=>{bleDevice.gatt.connected=true;connected=true;bleRX={writeValueWithResponse:write};bleTX={readValue:read};},3800);
+  `);
+ }
+ while(events.length){
+  events.sort((a,b)=>a.at-b.at||a.id-b.id);const e=events.shift();if(e.at>5400)break;
+  now=e.at;if(motion&&now>=deadline)motion=false;e.fn();
+  for(let i=0;i<30;i++)await Promise.resolve();
+ }
+ return {starts,stops,keeps,commands,stopped: !motion||deadline<=5400};
+}
+
+const { readFile } = await import('node:fs/promises');
+const assert = (await import('node:assert/strict')).default;
+const html = await readFile(new URL('../docs/index.html', import.meta.url), 'utf8');
+const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+for (const event of ['up', 'blur', 'capture']) {
+ const result = await simulate(script, event, 80);
+ assert.equal(result.starts, 1, event);
+ assert.ok(result.keeps >= 4, event);
+ assert.equal(result.stops, 1, event);
+ assert.ok(result.stopped, event);
+ assert.equal(result.commands.at(-1)[1], 'jogStop', event);
+}
+const disconnected = await simulate(script, 'disconnect', 80);
+assert.equal(disconnected.starts, 1);
+assert.ok(disconnected.keeps >= 4);
+assert.equal(disconnected.stops, 0);
+assert.ok(disconnected.stopped);
+assert.ok(disconnected.commands.every(([at]) => at < 2850));
+assert.equal((await simulate(script, 'early', 80)).starts, 0);
+const expired = await simulate(script, 'up', 130);
+assert.equal(expired.starts, 1);
+assert.equal(expired.keeps, 0);
+assert.ok(expired.stopped);
+console.log('BLE jog hold, release, blur, lost capture, disconnect, and lease expiry passed');

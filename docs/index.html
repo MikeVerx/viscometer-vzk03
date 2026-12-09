@@ -33,27 +33,62 @@ async function bleWrite(s){await bleRX.writeValueWithResponse(encoder.encode(s))
 async function bleRead(){const v=await bleTX.readValue();return new Uint8Array(v.buffer.slice(v.byteOffset,v.byteOffset+v.byteLength));}
 const nap=ms=>new Promise(r=>setTimeout(r,ms));
 function checkSignal(signal,epoch){if(stopPending)throw Error('STOP_PREEMPT');if(signal?.aborted||epoch!==bleEpoch||!bleConnected())throw Error('Bluetooth отключён или запрос отменён');}
-async function blePage(frame,signal,epoch){checkSignal(signal,epoch);await bleWrite('!');for(let i=0;i<frame.length;i+=19){checkSignal(signal,epoch);await bleWrite('+'+frame.slice(i,i+19));}await bleWrite('=');
- let h='',until=Date.now()+10000;while(Date.now()<until){checkSignal(signal,epoch);await bleWrite('?');h=decoder.decode(await bleRead());if(h[0]==='R')break;await nap(30);}const m=/^R(\d+),(\d+),(\d+)$/.exec(h);if(!m)throw Error('Таймаут ответа BLE');const status=Number(m[1]),total=Number(m[2]),n=Number(m[3]);if(n>4096||total>2000000||n>total)throw Error('Некорректный размер BLE');const data=new Uint8Array(n);
+async function blePage(frame,signal,epoch,opt){
+ const checkFrame=()=>{checkSignal(signal,epoch);if(opt.jog?.released)throw Error('JOG_RELEASED');};
+ checkFrame();await bleWrite('!');
+ for(let i=0;i<frame.length;i+=19){checkFrame();await bleWrite('+'+frame.slice(i,i+19));}
+ checkFrame();
+ if(opt.jogStart)opt.jog.started=true;
+ await bleWrite('=');
+ let h='',until=Date.now()+10000;while(Date.now()<until){checkSignal(signal,epoch);if(!opt.jogAck)await bleWrite('?');h=decoder.decode(await bleRead());if(h[0]==='R')break;await nap(30);}const m=/^R(\d+),(\d+),(\d+)$/.exec(h);if(!m)throw Error('Таймаут ответа BLE');const status=Number(m[1]),total=Number(m[2]),n=Number(m[3]);if(n>4096||total>2000000||n>total)throw Error('Некорректный размер BLE');if(opt.jogAck&&status===200)return {status,total:0,data:new Uint8Array(0)};
+ const data=new Uint8Array(n);
  for(let off=0;off<n;){checkSignal(signal,epoch);const take=Math.min(bleChunk,n-off);await bleWrite('?'+off+','+take);const part=await bleRead();if(part.length!==take){if(bleChunk>20){bleChunk=20;continue;}throw Error('Неполный BLE-пакет');}data.set(part,off);off+=take;}
  return {status,total,data};}
 async function bleFetch(path,opt={}){const epoch=bleEpoch,signal=opt.signal,method=opt.method||'GET';checkSignal(signal,epoch);let url=new URL(path,'https://device.invalid'),body=opt.body?new URLSearchParams(opt.body):new URLSearchParams();for(const [k,v] of url.searchParams)body.set(k,v);let offset=0,total=null,status=0,all=null;
- do{checkSignal(signal,epoch);const q=new URLSearchParams(body);if(offset)q.set('offset',String(offset));const frame=method+' '+url.pathname+(q.size?'?'+q.toString():'');const page=await blePage(frame,signal,epoch);if(total===null){total=page.total;status=page.status;all=new Uint8Array(total);}if(total!==page.total||status!==page.status||offset+page.data.length>total||(offset<total&&!page.data.length))throw Error('Данные изменились во время передачи');all.set(page.data,offset);offset+=page.data.length;if(method!=='GET'&&offset<total)throw Error('Ответ команды слишком длинный');}while(offset<total);
+ do{checkSignal(signal,epoch);const q=new URLSearchParams(body);if(offset)q.set('offset',String(offset));const frame=method+' '+url.pathname+(q.size?'?'+q.toString():'');const page=await blePage(frame,signal,epoch,opt);if(total===null){total=page.total;status=page.status;all=new Uint8Array(total);}if(total!==page.total||status!==page.status||offset+page.data.length>total||(offset<total&&!page.data.length))throw Error('Данные изменились во время передачи');all.set(page.data,offset);offset+=page.data.length;if(method!=='GET'&&offset<total)throw Error('Ответ команды слишком длинный');}while(offset<total);
  return new Response(all,{status,headers:{'Content-Type':'text/plain; charset=utf-8'}});}
-function deviceFetch(path,opt={}){if(!hosted){const headers=new Headers(opt.headers||{});if(opt.method==='POST')headers.set('X-VZK-Command','1');return nativeFetch(path,{...opt,headers});}if(!bleConnected())return Promise.reject(Error('Сначала подключите Bluetooth'));const epoch=bleEpoch;const task=bleQueue.catch(()=>{}).then(async()=>{if(stopPending)throw Error('STOP_PREEMPT');if(epoch!==bleEpoch||opt.signal?.aborted)throw Error('Запрос отменён');try{return await bleFetch(path,opt);}catch(e){if(e.message!=='STOP_PREEMPT'&&bleDevice?.gatt.connected)bleDevice.gatt.disconnect();throw e;}});bleQueue=task;return task;}
+function deviceFetch(path,opt={}){if(!hosted){const headers=new Headers(opt.headers||{});if(opt.method==='POST')headers.set('X-VZK-Command','1');return nativeFetch(path,{...opt,headers});}if(!bleConnected())return Promise.reject(Error('Сначала подключите Bluetooth'));const epoch=bleEpoch;const task=bleQueue.catch(()=>{}).then(async()=>{if(stopPending)throw Error('STOP_PREEMPT');if(epoch!==bleEpoch||opt.signal?.aborted)throw Error('Запрос отменён');try{return await bleFetch(path,opt);}catch(e){if(e.message!=='STOP_PREEMPT'&&e.message!=='JOG_RELEASED'&&bleDevice?.gatt.connected)bleDevice.gatt.disconnect();throw e;}});bleQueue=task;return task;}
 function downloadText(name,content,type='text/plain'){const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
 
 const tabs=[...document.querySelectorAll('nav [data-tab]')];function showTab(id){release();for(const t of tabs){const on=t.dataset.tab===id;t.setAttribute('aria-selected',String(on));$(t.dataset.tab).hidden=!on;}}for(const t of tabs)t.addEventListener('click',()=>showTab(t.dataset.tab));showTab('control');
-async function request(action,value='',extra={},quiet=false){const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),hosted?10000:2200);try{const r=await deviceFetch('/api/control',{method:'POST',body:new URLSearchParams({action,value,...extra}),signal:controller.signal,cache:'no-store'});const msg=await r.text();if(!r.ok){if(!quiet)$('cmdError').textContent=msg;return false;}if(!quiet)$('cmdError').textContent='';return true;}catch{if(!quiet)$('cmdError').textContent='Нет связи с прибором';return false;}finally{clearTimeout(timeout);}}
+async function request(action,value='',extra={},quiet=false,jog=null){const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),hosted?10000:2200);try{const jogStart=action==='jogStart';if(jog?.released)return false;if(jogStart&&!hosted)jog.started=true;const r=await deviceFetch('/api/control',{method:'POST',body:new URLSearchParams({action,value,...extra}),signal:controller.signal,cache:'no-store',jog,jogStart,jogAck:action==='jogStart'||action==='jogKeep'||action==='jogStop'});const msg=await r.text();if(!r.ok){if(!quiet)$('cmdError').textContent=msg;return false;}if(!quiet)$('cmdError').textContent='';return true;}catch{if(!quiet&&!jog?.released)$('cmdError').textContent='Нет связи с прибором';return false;}finally{clearTimeout(timeout);}}
 function queueSetting(action,value){settingsPending=settingsPending.then(()=>request(action,value));return settingsPending;}
 function pair(a,b,action){for(const [x,y] of [[a,b],[b,a]]){$(x).addEventListener('input',()=>{if($(x).value!=='')$(y).value=$(x).value;});$(x).addEventListener('change',()=>{if($(x).checkValidity())queueSetting(action,$(x).value);else $('cmdError').textContent='Скорость вне диапазона';});}}
 pair('lr','ln','liftSpeed');pair('wr','wn','workSpeed');
 for(const a of ['setUp','setDown','goUp','goDown'])$(a).onclick=async()=>{release();await settingsPending;await request(a);};
 $('stop').onclick=async()=>{if(hosted&&bleConnected()){stopPending=true;bleEpoch++;release();try{await bleQueue.catch(()=>{});await bleStop.writeValueWithResponse(encoder.encode('!'));text('cmdError','СТОП отправлен. Проверьте остановку на приборе.');}catch{text('cmdError','СТОП не подтверждён: нажмите физическую кнопку X.');}finally{stopPending=false;initial=true;}}else{release();request('stop');}};$('direction').onchange=()=>queueSetting('direction',$('direction').value);$('rotorTest').onclick=async()=>{await settingsPending;if($('testRPM').reportValidity())request('rotorTest',$('testRPM').value);};
-// One start, periodic lease only, one release. Keep never starts movement. No DOM replacement of held button.
-function release(){const h=held;if(!h)return;held=null;h.released=true;clearTimeout(h.timer);h.el.classList.remove('held');if(h.started)request('jogStop','',{token:h.token},true);}
-async function keep(h){if(held!==h||h.released)return;const ok=await request('jogKeep','',{token:h.token},true);if(held!==h)return;if(!ok){release();return;}h.timer=setTimeout(()=>keep(h),180);}
-for(const id of ['up','down']){const el=$(id);el.addEventListener('contextmenu',e=>e.preventDefault());el.addEventListener('selectstart',e=>e.preventDefault());el.addEventListener('pointerdown',async e=>{if(stopPending||traceBusy||reportBusy||!e.isPrimary||(e.pointerType==='mouse'&&e.button!==0))return;e.preventDefault();release();const h={el,token:(++serial>>>0)||1,released:false,started:false,timer:null,pointer:e.pointerId};held=h;el.classList.add('held');try{el.setPointerCapture(e.pointerId);}catch{}await settingsPending;if(h.released)return;h.started=true;const ok=await request('jogStart',id,{token:h.token});if(h.released||held!==h){await request('jogStop','',{token:h.token},true);return;}if(!ok){release();return;}h.timer=setTimeout(()=>keep(h),180);});for(const ev of ['pointerup','pointercancel','lostpointercapture'])el.addEventListener(ev,e=>{if(held&&held.pointer===e.pointerId)release();});}
+// One start per press. Renewal never starts a stopped jog.
+function release(){
+ const h=held;if(!h)return;
+ held=null;h.released=true;clearTimeout(h.timer);h.el.classList.remove('held');
+ if(h.started&&!stopPending&&(!hosted||bleConnected()))request('jogStop','',{token:h.token},true);
+}
+async function runJog(h,action,value=''){
+ const sent=performance.now();
+ const ok=await request(action,value,{token:h.token},action==='jogKeep',h);
+ if(held!==h)return;
+ if(!ok){release();return;}
+ // Include BLE round-trip time in the interval instead of delaying after the reply.
+ h.timer=setTimeout(()=>runJog(h,'jogKeep'),Math.max(0,180-(performance.now()-sent)));
+}
+for(const id of ['up','down']){
+ const el=$(id);
+ el.addEventListener('contextmenu',e=>e.preventDefault());
+ el.addEventListener('selectstart',e=>e.preventDefault());
+ el.addEventListener('pointerdown',async e=>{
+  if(held||stopPending||traceBusy||reportBusy||!e.isPrimary||e.button!==0)return;
+  e.preventDefault();
+  const h={el,token:(++serial>>>0)||1,released:false,started:false,timer:null,pointer:e.pointerId,mouse:e.pointerType==='mouse'};
+  held=h;el.classList.add('held');
+  try{el.setPointerCapture(e.pointerId);}catch{}
+  await settingsPending;
+  if(held===h)await runJog(h,'jogStart',id);
+ });
+ el.addEventListener('lostpointercapture',e=>{if(held?.pointer===e.pointerId)release();});
+}
+for(const ev of ['pointerup','pointercancel'])window.addEventListener(ev,e=>{if(held?.pointer===e.pointerId)release();},true);
+window.addEventListener('mouseup',e=>{if(held?.mouse&&e.button===0)release();},true);
+window.addEventListener('pointermove',e=>{if(held?.mouse&&held.pointer===e.pointerId&&!(e.buttons&1))release();},true);
 window.addEventListener('blur',release);window.addEventListener('pagehide',release);document.addEventListener('visibilitychange',()=>{if(document.hidden)release();});
 function buildSpeeds(n,vals){const prev=[...$('speedFields').querySelectorAll('input')].map(x=>x.value);const defaults=[10,25,50,100,150];$('speedFields').replaceChildren();for(let i=0;i<n;i++){const lab=document.createElement('label');lab.textContent='Точка '+(i+1);const inp=document.createElement('input');inp.type='number';inp.min='1';inp.max='300';inp.step='any';inp.required=true;inp.value=vals?.[i]??prev[i]??defaults[i]??'';lab.append(inp);$('speedFields').append(lab);}}
 buildSpeeds(5);$('pointCount').onchange=()=>{if($('pointCount').reportValidity()){const n=Number($('pointCount').value);if(Number.isInteger(n)&&n>=1&&n<=16)buildSpeeds(n);}};
