@@ -57,6 +57,7 @@ bool otaBenchPending=false,otaBenchSignatureOK=false,otaBenchSetupOK=false;
 uint32_t otaBenchStarted=0;
 #endif
 bool otaGo=false,otaCancel=false;unsigned otaPct=0;
+String otaPendingVersion,otaPendingDigest;
 uint32_t stateAt=0,lastDraw=0,lastRaw=0,sampleSeq=0,usedSeq=0;
 float rotorTarget=100,testRPM=10,setupRPM=DEFAULT_SETUP_RPM,workRPM=DEFAULT_WORK_RPM,rotorActual=0,mass=NAN,deltaGrams=NAN,result=NAN;
 long raw=0,emptyRaw=0,workHeight=0;bool homed=false,heightValid=false,settingLower=false,reverseRotor=false,storageOK=false;
@@ -363,10 +364,20 @@ String executeCommand(){String a=apiArg("action");double v;uint32_t token;
 #ifndef VZK_HOST_TEST
  if(otaBenchMotionLocked.load())return "Стенд OTA: идёт самопроверка";
 #endif
- if(a=="ota"){if(!otaReleaseSupported())return "OTA отключено: требуется проверка подписи и отката";if(state!=IDLE||moving()||rotorActual>0||!boundsReady()||pos()!=0)return "Поднимите головку в Set Up и остановите прибор";
+ if(a=="ota"){if(!otaReleaseSupported())return "OTA отключено: нет публичного ключа выпуска";if(state!=IDLE||moving()||rotorActual>0||!boundsReady()||pos()!=0)return "Поднимите головку в Set Up и остановите прибор";
 #ifndef VZK_HOST_TEST
  if(WiFi.status()!=WL_CONNECTED)return "Подключите прибор к Wi-Fi с интернетом";
 #endif
+ const String requested=apiArg("value"),digest=apiArg("sha");
+ if(apiArg("hardware")!=OTA_HARDWARE||requested.length()>11||digest.length()!=64)return "OTA: несовместимый вариант или версия";
+#ifndef VZK_HOST_TEST
+ unsigned long remote=0,current=0;
+ for(size_t i=0;i<digest.length();++i)if(OtaManifest::hexDigit(digest[i])<0)return "OTA: неверный SHA-256";
+ const size_t currentLength=strcspn(VERSION,"-");
+ if(!OtaManifest::versionCode(requested.c_str(),requested.length(),remote)||
+    !OtaManifest::versionCode(VERSION,currentLength,current)||remote<=current)return "OTA: укажите более новую версию";
+#endif
+ otaPendingVersion=requested;otaPendingDigest=digest;
  enter(OTA_CONFIRM);notice="Подтвердите обновление физической кнопкой OK на приборе";return "";}
  if(a=="finiteJog"){
   if(!rpcActive||!tokenArg(token)||!finiteJogTicket.matches(token,rpcBleGeneration,bleActiveGeneration.load()))

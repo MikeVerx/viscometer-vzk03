@@ -201,11 +201,11 @@ assert.ok(otaAvailability({...device,otaVerified:false},manifest,fresh));
 
 const source=script.slice(script.indexOf('async function startOta('),script.indexOf("$('otaTop').onclick"));
 const runClick=new Function('initialReason','reasonAfterRefresh','confirmed','simulateDisconnect',`
- let otaBusy=false,checks=0,sends=0,otaManifest={version:'3.3.10'};
+ let otaBusy=false,checks=0,sends=0,otaManifest={version:'3.3.10',hardware:'test-target',sha:'test-digest'};
  const currentOtaStatus=()=>++checks===1?initialReason:checks===2?reasonAfterRefresh:simulateDisconnect?'Disconnected':'';
  const renderOta=()=>{},refreshOtaManifest=async()=>{},text=()=>{};
  const confirm=()=>confirmed;
- const request=async action=>{if(action==='ota')++sends;return true;};
+ const request=async (action,version,extra)=>{if(action==='ota'&&version==='3.3.10'&&extra.hardware==='test-target'&&extra.sha==='test-digest')++sends;return true;};
  ${source}
  return startOta().then(()=>sends);
 `);

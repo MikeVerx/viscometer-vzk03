@@ -163,7 +163,8 @@ jobs:
           cp -a "$src" ci-output/source/
           test -f ci-output/source/viscometer/viscometer.ino
           cat > ci-output/usb-flash/README.txt <<'EOF'
-          Experimental VZK03 ESP32 build. Disconnect motor power and export reports first.
+          Experimental VZK03 bridge built without a release public key. Do not distribute through legacy OTA.
+          Disconnect motor power and export reports before bench USB installation.
           Save a full 4 MB backup using esptool before changing partitions.
           First USB installation, ESP32 Dev Module 4 MB only; never erase all flash.
           Replace COM10 with your actual port. Run from this directory (esptool v5).

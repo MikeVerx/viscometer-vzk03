@@ -245,7 +245,7 @@ async function pollLoop(){await poll();setTimeout(pollLoop,held?500:Math.min(500
 $('connectPanel').hidden=!hosted;$('bleConnect').onclick=connectBLE;if(hosted)text('status','Подключите Bluetooth или откройте локальный Wi-Fi интерфейс.');
 $('diagnostics').onclick=()=>{if(lastState)downloadText('VZK03_diagnostics.json',JSON.stringify(lastState,null,2),'application/json');else text('cmdError','Нет телеметрии');};
 const OTA_STATE_TTL=6000,OTA_MANIFEST_TTL=60000;
-let otaStateAt=-Infinity,otaManifestAt=-Infinity,otaManifest=null,otaManifestRequest=null,otaBusy=false,otaRenderTimer;
+let otaStateAt=-Infinity,otaManifestAt=-Infinity,otaManifest=null,otaManifestTarget='',otaManifestRequest=null,otaBusy=false,otaRenderTimer;
 function otaVersion(value,allowSuffix=false){
  if(typeof value!=='string')return null;
  const m=/^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})(-[A-Za-z0-9.-]+)?$/.exec(value);
@@ -258,7 +258,7 @@ function parseOtaManifest(content){
  const [version,size,sha,hardware]=fields,bytes=Number(size);
  if(otaVersion(version)===null||!/^\d+$/.test(size)||bytes<65536||bytes>0x1f0000||
     !/^[a-f0-9]{64}$/.test(sha)||!/^[a-z0-9-]{1,48}$/.test(hardware))return null;
- return {version,hardware};
+ return {version,hardware,sha};
 }
 function otaAvailability(device,release,context){
  if(!context.connected||!context.fresh)return 'Нет свежей связи с прибором';
@@ -302,11 +302,13 @@ function renderOta(){
 }
 function refreshOtaManifest(force=false){
  if(otaManifestRequest)return otaManifestRequest;
- if(!force&&performance.now()-otaManifestAt<OTA_MANIFEST_TTL)return Promise.resolve();
+ const hardware=lastState?.hardwareVariant;
+ if(typeof hardware!=='string'||!/^[a-z0-9-]{1,48}$/.test(hardware))return Promise.resolve();
+ if(!force&&otaManifestTarget===hardware&&performance.now()-otaManifestAt<OTA_MANIFEST_TTL)return Promise.resolve();
  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),5000);
- otaManifestRequest=nativeFetch('./firmware/manifest.txt',{cache:'no-store',signal:controller.signal})
+ otaManifestRequest=nativeFetch('./firmware/signed/'+hardware+'/manifest.txt',{cache:'no-store',signal:controller.signal})
   .then(async r=>r.ok?parseOtaManifest(await r.text()):null).catch(()=>null)
-  .then(entry=>{otaManifest=entry;otaManifestAt=performance.now();})
+  .then(entry=>{otaManifest=entry;otaManifestTarget=hardware;otaManifestAt=performance.now();})
   .finally(()=>{clearTimeout(timer);otaManifestRequest=null;renderOta();});
  return otaManifestRequest;
 }
@@ -318,7 +320,7 @@ async function startOta(){
   if(currentOtaStatus())return;
   if(!confirm('Сохраните отчёт. Начать обновление до '+otaManifest.version+'? Затем нажмите OK на приборе.'))return;
   if(currentOtaStatus())return;
-  if(await request('ota'))text('status','Подтвердите физической кнопкой OK на приборе.');
+  if(await request('ota',otaManifest.version,{hardware:otaManifest.hardware,sha:otaManifest.sha}))text('status','Подтвердите физической кнопкой OK на приборе.');
  }finally{otaBusy=false;renderOta();}
 }
 $('otaTop').onclick=$('ota').onclick=startOta;

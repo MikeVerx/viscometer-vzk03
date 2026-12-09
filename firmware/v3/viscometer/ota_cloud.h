@@ -10,15 +10,16 @@
 #include "ota_roots.h"
 #include "ota_bench_crypto.h"
 namespace OtaCloud {
-constexpr char BASE[]="https://mikeverx.github.io/viscometer-vzk03/firmware/";
+constexpr char BASE[]="https://mikeverx.github.io/viscometer-vzk03/firmware/signed/";
+String releaseUrl(const char* file){return String(BASE)+OTA_HARDWARE+"/"+file;}
 bool canceled(){Guard g;return otaCancel||state!=OTA_RUNNING;}
 void progress(unsigned p){Guard g;otaPct=p;}
-void otaResult(const String& message){Guard g;otaGo=false;otaCancel=false;notice=message;enter(IDLE);}
+void otaResult(const String& message){Guard g;otaGo=false;otaCancel=false;otaPendingVersion="";otaPendingDigest="";notice=message;enter(IDLE);}
 size_t download(const char* file,uint8_t* data,size_t capacity){
  WiFiClientSecure tls;tls.setCACert(OTA_ROOTS);HTTPClient http;
  http.setConnectTimeout(8000);http.setTimeout(8000);
  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);http.useHTTP10(true);
- if(!http.begin(tls,String(BASE)+file))return 0;
+ if(!http.begin(tls,releaseUrl(file)))return 0;
  const int rc=http.GET(),size=http.getSize();
  const size_t read=rc==200&&size>0&&static_cast<size_t>(size)<=capacity?
    http.getStream().readBytes(data,size):0;
@@ -32,13 +33,14 @@ bool downloadManifest(OtaManifest::Release& release){
  if(!size||canceled())return false;
  const size_t signatureSize=download("manifest.sig",signature,sizeof(signature));
  return OtaManifest::verifiedRelease(text,size,signature,signatureSize,OTA_HARDWARE,
-                                     OtaBench::verifyTestSignature,release);
+                                     OtaBench::verifyReleaseSignature,release);
 }
 String flash(const OtaManifest::Release& release){
  const auto bytes=release.bytes;
  const esp_partition_t* part=esp_ota_get_next_update_partition(nullptr);if(!part||bytes>part->size)return "OTA: нет подходящего второго раздела";
  WiFiClientSecure tls;tls.setCACert(OTA_ROOTS);HTTPClient http;http.setConnectTimeout(8000);http.setTimeout(8000);http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);http.useHTTP10(true);
- if(!http.begin(tls,String(BASE)+"vzk03-"+release.version+".bin"))return "OTA: HTTPS недоступен";int rc=http.GET();if(rc!=200||http.getSize()!=(int)bytes){http.end();return "OTA: файл или размер не совпадает с манифестом";}
+ const String filename=String("vzk03-")+release.version+".bin";
+ if(!http.begin(tls,releaseUrl(filename.c_str())))return "OTA: HTTPS недоступен";int rc=http.GET();if(rc!=200||http.getSize()!=(int)bytes){http.end();return "OTA: файл или размер не совпадает с манифестом";}
  if(canceled()||!Update.begin(bytes,U_FLASH)){http.end();return "OTA: отмена или ошибка раздела";}
  mbedtls_sha256_context sha;mbedtls_sha256_init(&sha);bool ok=mbedtls_sha256_starts(&sha,0)==0;uint8_t buf[1024],hash[32];size_t done=0;uint32_t last=millis(),start=last;auto* stream=http.getStreamPtr();
  while(ok&&done<bytes&&!canceled()&&millis()-last<10000&&millis()-start<300000){int available=stream?stream->available():0;if(available<=0){if(!http.connected())break;delay(5);continue;}size_t wanted=min(min((size_t)available,sizeof(buf)),bytes-done);int n=stream->read(buf,wanted);if(n<=0){delay(1);continue;}last=millis();ok=mbedtls_sha256_update(&sha,buf,n)==0&&Update.write(buf,n)==(size_t)n;done+=n;progress((unsigned)(done*100/bytes));delay(1);}
@@ -50,7 +52,10 @@ String flash(const OtaManifest::Release& release){
  return "";
 }
 }
-void otaServiceLoop(){using namespace OtaCloud;{Guard g;if(!otaGo||state!=OTA_RUNNING)return;otaGo=false;}
+void otaServiceLoop(){
+ using namespace OtaCloud;
+ String authorizedVersion,authorizedDigest;
+ {Guard g;if(!otaGo||state!=OTA_RUNNING)return;otaGo=false;authorizedVersion=otaPendingVersion;authorizedDigest=otaPendingDigest;}
  if(!otaReleaseSupported()){otaResult("OTA отключено: требуется проверка подписи и отката");return;}
  if(canceled()){otaResult("OTA отменено");return;}if(WiFi.status()!=WL_CONNECTED){otaResult("OTA: подключите домашний Wi-Fi");return;}
  // A valid clock is required for TLS certificate dates. No insecure TLS fallback.
@@ -58,6 +63,9 @@ void otaServiceLoop(){using namespace OtaCloud;{Guard g;if(!otaGo||state!=OTA_RU
  if(canceled()||time(nullptr)<1700000000){otaResult("OTA: время TLS не синхронизировано или отменено");return;}
  OtaManifest::Release release;
  if(!downloadManifest(release)){otaResult("OTA: подпись или манифест недействительны");return;}
+ if(authorizedVersion!=release.version||!OtaManifest::digestMatchesHex(release,authorizedDigest.c_str(),authorizedDigest.length())){
+  otaResult("OTA: выпуск изменился, подтвердите новый выпуск");return;
+ }
  unsigned long remote=0,current=0;String currentVersion(VERSION);int dash=currentVersion.indexOf('-');if(dash>0)currentVersion=currentVersion.substring(0,dash);
  if(!OtaManifest::versionCode(release.version,strlen(release.version),remote)||
     !OtaManifest::versionCode(currentVersion.c_str(),currentVersion.length(),current)||remote<=current){otaResult("OTA: новая версия не найдена");return;}

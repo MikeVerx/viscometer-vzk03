@@ -80,6 +80,15 @@ inline bool verifiedRelease(const uint8_t* data,size_t size,const uint8_t* signa
   return true;
 }
 
+inline bool digestMatchesHex(const Release& release,const char* hex,size_t length) {
+  if(length!=sizeof(release.digest)*2)return false;
+  for(size_t i=0;i<sizeof(release.digest);++i){
+    const int hi=hexDigit(hex[2*i]),lo=hexDigit(hex[2*i+1]);
+    if(hi<0||lo<0||release.digest[i]!=(hi<<4|lo))return false;
+  }
+  return true;
+}
+
 inline bool imageMatches(const Release& release,size_t actualBytes,const uint8_t* digest) {
   return actualBytes==release.bytes&&memcmp(release.digest,digest,sizeof(release.digest))==0;
 }

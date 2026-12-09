@@ -28,6 +28,13 @@ int main() {
   OtaManifest::Release valid,unused;
   assert(check(MANIFEST,SIGNATURE,sizeof(SIGNATURE),valid));
   assert(!strcmp(valid.version,"3.3.99")&&valid.bytes==65536);
+  const char* hex=strchr(strchr(MANIFEST,'\n')+1,'\n')+1;
+  assert(OtaManifest::digestMatchesHex(valid,hex,64));
+  assert(!OtaManifest::digestMatchesHex(valid,hex,63));
+  char differentDigest[64];
+  memcpy(differentDigest,hex,sizeof(differentDigest));
+  differentDigest[0]=differentDigest[0]=='0'?'1':'0';
+  assert(!OtaManifest::digestMatchesHex(valid,differentDigest,sizeof(differentDigest)));
   char altered[sizeof(MANIFEST)];
   memcpy(altered,MANIFEST,sizeof(altered));
   altered[5]='8';

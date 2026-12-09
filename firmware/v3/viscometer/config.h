@@ -18,9 +18,13 @@ constexpr bool HOLD_LIFT=true;
 constexpr long DEFAULT_SCALE_OFFSET=1218902L;
 constexpr float DEFAULT_SCALE_FACTOR=28333.0703125f;
 constexpr unsigned MAX_POINTS=16;
-constexpr char VERSION[]="3.3.7-TMC2209-OTA-BENCH";
+constexpr char VERSION[]="3.3.9-TMC2209-OTA-BRIDGE";
 constexpr char OTA_HARDWARE[]="vzk03-esp32-tmc2209-4m";
-constexpr bool otaReleaseSupported() {
-  // The current downloader checks SHA-256. Verified signatures and boot rollback must be implemented before enabling releases.
-  return false;
-}
+// Only a separately provisioned, reviewed public release key can enable this channel.
+#if __has_include("ota_release_public_key.h")
+#include "ota_release_public_key.h"
+#define VZK_OTA_RELEASE_KEY 1
+#else
+#define VZK_OTA_RELEASE_KEY 0
+#endif
+constexpr bool otaReleaseSupported(){return VZK_OTA_RELEASE_KEY==1;}
