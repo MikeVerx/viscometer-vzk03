@@ -196,6 +196,10 @@ jobs:
           Hardware, BLE and OTA rollback not validated. Never publish this candidate as OTA until approved.
           EOF
           (cd ci-output/usb-flash && sha256sum *.bin > SHA256SUMS.txt)
+          python3 firmware/v3/package_usb.py --mode "$VZK03_BUILD_MODE" \
+            --build "$RUNNER_TEMP/vzk-build" \
+            --boot-app0 "$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.10/tools/partitions/boot_app0.bin" \
+            --output "ci-output/VZK03-USB-$VZK03_BUILD_MODE.zip"
           echo 'Firmware compiled; OTA candidate size and partition layout checked. Hardware validation still required.' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload diagnostics and candidate (never deploy)
         if: always()
