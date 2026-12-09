@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ВЗК.03 · разовый переход на 3.3.8</title>
+<style>
+:root{font:16px/1.55 system-ui,sans-serif;color:#172a34;background:#edf1f3}
+main{max-width:36rem;margin:2rem auto;padding:1.4rem;background:white;border-radius:1rem}
+h1{font-size:1.5rem;margin:0 0 .8rem}
+button{min-height:44px;margin:.3rem .3rem .3rem 0;padding:.4rem .8rem;font:inherit;border:1px solid #086e78;border-radius:.5rem;background:white;color:#075b62}
+button:last-of-type:enabled{background:#086e78;color:white}
+button:disabled{opacity:.55;border-color:#60717b;color:#60717b}
+p{margin:.7rem 0}
+#status{padding:.8rem;background:#edf5f5;border-radius:.5rem;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1>Разовый переход на 3.3.8</h1>
+<p id="device"></p>
+<p>Прибор должен быть подключён к Wi‑Fi. Остановите измерение и поднимите головку в Set Up при подтверждённых границах.</p>
+<button id="connect" type="button" disabled>Подключить и проверить</button>
+<button id="install" type="button" disabled>Запросить обновление</button>
+<p id="status" role="status" aria-live="polite">Проверка ссылки…</p>
+<p>После запроса подтвердите установку кнопкой OK на приборе. Кнопка X на приборе отменяет запрос.</p>
+</main>
+<script>
+'use strict';
+const SERVICE='4a3e0300-9508-45fa-a65f-1cc89d030001';
+const RX='4a3e0300-9508-45fa-a65f-1cc89d030002';
+const TX='4a3e0300-9508-45fa-a65f-1cc89d030003';
+const FROM='3.3.5-TMC2209-FINITE-JOG', RELEASE='3.3.8', FRESH_MS=12000;
+
+function parseLink(fragment){
+ const values=new URLSearchParams(fragment.slice(1));
+ const device=values.get('device'),sha=values.get('sha256');
+ if(values.size!==2||!/^VZK03-[0-9a-f]{1,4}$/.test(device??'')||!/^[a-f0-9]{64}$/.test(sha??''))return null;
+ return {device,sha};
+}
+function parseLegacyManifest(text){
+ if(typeof text!=='string'||text.length>200)return null;
+ const fields=text.trimEnd().split(/\r?\n/),[version,length,sha]=fields;
+ if(fields.length!==3||version!==RELEASE||!/^[1-9][0-9]*$/.test(length??'')||
+    Number(length)<65536||Number(length)>0x1f0000||!/^[a-f0-9]{64}$/.test(sha??''))return null;
+ return {version,bytes:Number(length),sha};
+}
+function bridgeGate(expected,manifest,actual,now){
+ if(!actual?.connected||actual.device!==expected.device)return 'Подключите прибор, указанный в ссылке.';
+ if(actual.version!==FROM)return 'Этот переход доступен только с прошивки '+FROM+'.';
+ if(!manifest)return 'На GitHub Pages не подтвердился манифест или файл 3.3.8. Команда не отправлена.';
+ if(manifest.version!==RELEASE||manifest.sha!==expected.sha)return 'Манифест не соответствует согласованной сборке 3.3.8.';
+ const age=now-actual.readAt;
+ if(!Number.isFinite(age)||age<0||age>FRESH_MS)return 'Проверка устарела. Подключите и проверьте снова.';
+ const data=actual.state;
+ if(data?.state!=='idle'||data.moving!==false||data.rotor!==0)return 'Прибор занят. Остановите измерение и движение.';
+ if(data.bounds!==true||data.position!==0)return 'Нужны подтверждённые границы и головка в Set Up.';
+ if(typeof data.wifiRSSI!=='number'||!(data.wifiRSSI<0)||!data.lanIP||data.lanIP==='0.0.0.0')
+  return 'Прибор не подключён к Wi-Fi. Настройте Wi-Fi на обычной странице и вернитесь сюда.';
+ return '';
+}
+async function requestBridge(expected,readManifest,readDevice,now,send){
+ const manifest=await readManifest();
+ const actual=await readDevice();
+ const reason=bridgeGate(expected,manifest,actual,now());
+ if(reason)return reason;
+ await send();
+ return '';
+}
+
+const encoder=new TextEncoder(),decoder=new TextDecoder();
+const $=id=>document.getElementById(id);
+const expected=parseLink(location.hash);
+let link=null,busy=false,attempted=false,readyUntil=0,expiry;
+function status(message){$('status').textContent=message;}
+function actions(){
+ $('connect').disabled=busy||attempted||!expected||!navigator.bluetooth;
+ $('install').disabled=busy||attempted||!link?.device.gatt.connected||!readyUntil||performance.now()>readyUntil;
+}
+function invalidate(){
+ readyUntil=0;
+ clearTimeout(expiry);
+ actions();
+}
+function checkLink(session,deadline){
+ if(document.hidden||session!==link||!session.device.gatt.connected||performance.now()>=deadline)throw Error('Связь с прибором прервана или запрос истёк.');
+}
+async function rpc(session,method,path,query=''){
+ const deadline=performance.now()+10000;
+ const write=async value=>{checkLink(session,deadline);await session.rx.writeValueWithResponse(encoder.encode(value));};
+ const read=async ()=>{
+  checkLink(session,deadline);
+  const v=await session.tx.readValue();
+  return new Uint8Array(v.buffer,v.byteOffset,v.byteLength);
+ };
+ let offset=0,total=null,body=null;
+ do{
+  const args=query+(offset?'offset='+offset:'');
+  const frame=method+' '+path+(args?'?'+args:'');
+  await write('!');
+  for(let i=0;i<frame.length;i+=19)await write('+'+frame.slice(i,i+19));
+  await write('=');
+  let m;
+  do{
+   await write('?');
+   m=/^R(\d+),(\d+),(\d+)$/.exec(decoder.decode(await read()));
+   if(!m)await new Promise(resolve=>setTimeout(resolve,30));
+  }while(!m);
+  const [code,length,page]=m.slice(1).map(Number);
+  if(length>65536||page>4096||offset+page>length||(!page&&offset<length))throw Error('Некорректный ответ прибора.');
+  if(total===null){total=length;body=new Uint8Array(total);}
+  if(total!==length)throw Error('Ответ прибора изменился в процессе чтения.');
+  for(let pos=0;pos<page;){
+   const count=Math.min(session.chunk,page-pos);
+   await write('?'+pos+','+count);
+   const chunk=await read();
+   if(chunk.length!==count){
+    if(session.chunk>20){session.chunk=20;continue;}
+    throw Error('Получен неполный ответ прибора.');
+   }
+   body.set(chunk,offset+pos);
+   pos+=count;
+  }
+  if(code!==200)throw Error(decoder.decode(body).replace(/\0.*$/s,'')||'Прибор отклонил запрос.');
+  offset+=page;
+ }while(offset<total&&method==='GET');
+ if(offset!==total)throw Error('Получен неполный ответ прибора.');
+ return decoder.decode(body);
+}
+async function readManifest(){
+ try{
+  const response=await fetch('./firmware/manifest.txt',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(5000)});
+  const manifest=response.ok?parseLegacyManifest(await response.text()):null;
+  if(!manifest)return null;
+  const image=await fetch('./firmware/vzk03-3.3.8.bin',{method:'HEAD',cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(5000)});
+  return image.ok&&Number(image.headers.get('Content-Length'))===manifest.bytes?manifest:null;
+ }catch{return null;}
+}
+async function readDevice(session){
+ const readAt=performance.now();
+ checkLink(session,readAt+1000);
+ const data=JSON.parse(await rpc(session,'GET','/api/live'));
+ // A report requested earlier on this same BLE connection provides the exact installed version.
+ return {connected:session.device.gatt.connected,device:session.device.name,version:session.version,state:data,readAt};
+}
+$('connect').onclick=async()=>{
+ if(busy||attempted||!expected||!navigator.bluetooth)return;
+ busy=true;invalidate();
+ let device;
+ try{
+  if(link?.device.gatt.connected){
+   device=link.device;
+  }else{
+   device=await navigator.bluetooth.requestDevice({filters:[{name:expected.device,services:[SERVICE]}]});
+  }
+  if(device.name!==expected.device)throw Error('Выбран другой прибор.');
+  const session={device,chunk:240};
+  link=session;
+  device.addEventListener('gattserverdisconnected',()=>{
+   if(link!==session)return;
+   invalidate();
+   status(attempted?'Связь прервана. Проверьте экран прибора. Запрос повторно не отправляется.':'Bluetooth отключён.');
+  },{once:true});
+  status('Проверяю прибор. При запросе сопряжения введите PIN с его экрана.');
+  const gatt=device.gatt.connected?device.gatt:await device.gatt.connect();
+  const service=await gatt.getPrimaryService(SERVICE);
+  session.rx=await service.getCharacteristic(RX);
+  session.tx=await service.getCharacteristic(TX);
+  const manifest=await readManifest();
+  const snapshot=await readDevice(session);
+  if(snapshot.state.state!=='idle'||snapshot.state.moving!==false||snapshot.state.rotor!==0){
+   status('Прибор занят. Остановите измерение и движение.');return;
+  }
+  const report=JSON.parse(await rpc(session,'GET','/api/report'));
+  session.version=report.version;
+  const actual=await readDevice(session);
+  const reason=bridgeGate(expected,manifest,actual,performance.now());
+  if(reason){status(reason);return;}
+  readyUntil=actual.readAt+FRESH_MS;
+  expiry=setTimeout(()=>{invalidate();if(!busy&&!attempted)status('Проверка устарела. Подключите и проверьте снова.');},FRESH_MS);
+  status('Проверка пройдена. Запросите обновление и подтвердите его кнопкой OK на приборе.');
+ }catch(err){
+  device?.gatt.disconnect();
+  status(err.message||'Не удалось проверить прибор.');
+ }finally{busy=false;actions();}
+};
+$('install').onclick=async()=>{
+ if($('install').disabled||busy||attempted||!link)return;
+ busy=true;invalidate();
+ const session=link;
+ try{
+  status('Сверяю манифест и состояние ещё раз…');
+  const reason=await requestBridge(expected,readManifest,()=>readDevice(session),()=>performance.now(),async()=>{
+   attempted=true;
+   await rpc(session,'POST','/api/control','action=ota');
+  });
+  if(reason){status(reason);return;}
+  status('Прибор принял запрос. Нажмите OK на приборе. После перезапуска проверьте версию.');
+ }catch(err){
+  status((err.message||'Ответ прибора потерян.')+(attempted?' Проверьте экран прибора. Запрос повторно не отправляется.':''));
+ }finally{busy=false;actions();}
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)invalidate();});
+if(expected){
+ $('device').textContent='Прибор '+expected.device;
+ status(navigator.bluetooth?'Подключите указанный прибор по Bluetooth.':'Этот браузер не поддерживает Web Bluetooth.');
+}else status('Нужна ссылка на согласованный переход с именем прибора и SHA‑256 сборки.');
+actions();
+</script>
+</body>
+</html>
