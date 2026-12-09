@@ -8,12 +8,12 @@ async function simulate(src,event,latency){
  const clearTimeout=id=>{events=events.filter(e=>e.id!==id);};
  const nap=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  const element=()=>({listeners:{},classList:{add(){},remove(){}},setPointerCapture(){},addEventListener(n,f){this.listeners[n]=f;}});
- const controls={up:element(),down:element(),cmdError:element()};
+ const controls={up:element(),down:element(),cmdError:element(),jogDiagnostics:element()};
  const $=id=>controls[id];
  const window=element(),document=element();
  const performance={now:()=>now};
  const nativeFetch=()=>{throw Error('Unexpected HTTP');},hosted=true;
- let held=null,serial=0,settingsPending=Promise.resolve(),traceBusy=false,reportBusy=false;
+ let held=null,lastJog=null,lastState={notice:'Готов',uptimeMs:100},serial=0,settingsPending=Promise.resolve(),traceBusy=false,reportBusy=false;
  const text=()=>{};let initial,lastCount,shownRef,shownMeasure;
  class URL{
   constructor(path){this.pathname=path;this.searchParams=new URLSearchParams();}
@@ -50,8 +50,8 @@ async function simulate(src,event,latency){
  evalSource();
  function evalSource(){
   const ble=src.slice(src.indexOf("let bleDevice="),src.indexOf("function downloadText"));
-  const req=src.split("\n").find(l=>l.startsWith("async function request("));
-  const jog=src.slice(src.indexOf("function release()"),src.indexOf("function buildSpeeds"));
+  const req=src.slice(src.indexOf("async function request("),src.indexOf("function queueSetting"));
+  const jog=src.slice(src.indexOf("function renderJog("),src.indexOf("function buildSpeeds"));
   return eval(ble.replace(/const nap=.*?;\n/,'')+req+'\n'+jog+`
     bleDevice={gatt:{connected:true,disconnect(){if(this.connected){this.connected=false;connected=false;onBleDisconnect();}}}};
     bleRX={writeValueWithResponse:write};bleTX={readValue:read};
@@ -63,6 +63,7 @@ async function simulate(src,event,latency){
       else if(event==='capture')controls.up.listeners.lostpointercapture({pointerId:7});
       else (window.listeners.pointerup||controls.up.listeners.pointerup)({pointerId:7});
     },2850);
+    setTimeout(()=>observeJog(lastJog,{moving:false,notice:event==='disconnect'?'Готов':'Движение остановлено: удержание потеряно',uptimeMs:4000}),4100);
     if(event==='disconnect')setTimeout(()=>{bleDevice.gatt.connected=true;connected=true;bleRX={writeValueWithResponse:write};bleTX={readValue:read};},3800);
   `);
  }
@@ -71,7 +72,7 @@ async function simulate(src,event,latency){
   now=e.at;if(motion&&now>=deadline)motion=false;e.fn();
   for(let i=0;i<30;i++)await Promise.resolve();
  }
- return {starts,stops,keeps,commands,stopped: !motion||deadline<=5400};
+ return {starts,stops,keeps,commands,stopped: !motion||deadline<=5400,diagnostics:controls.jogDiagnostics.textContent};
 }
 
 const { readFile } = await import('node:fs/promises');
@@ -85,6 +86,8 @@ for (const event of ['up', 'blur', 'capture']) {
  assert.equal(result.stops, 1, event);
  assert.ok(result.stopped, event);
  assert.equal(result.commands.at(-1)[1], 'jogStop', event);
+ assert.ok(result.diagnostics.includes('пуск 1/1/1, продления 5/5/5'), event);
+ assert.ok(result.diagnostics.includes('Статус после хода: Движение остановлено: удержание потеряно'), event);
 }
 const disconnected = await simulate(script, 'disconnect', 80);
 assert.equal(disconnected.starts, 1);
@@ -92,9 +95,15 @@ assert.ok(disconnected.keeps >= 4);
 assert.equal(disconnected.stops, 0);
 assert.ok(disconnected.stopped);
 assert.ok(disconnected.commands.every(([at]) => at < 2850));
-assert.equal((await simulate(script, 'early', 80)).starts, 0);
+assert.ok(disconnected.diagnostics.includes('Bluetooth отключён'));
+assert.ok(!disconnected.diagnostics.includes('Статус после хода'));
+const early = await simulate(script, 'early', 80);
+assert.equal(early.starts, 0);
+assert.ok(early.diagnostics.includes('пуск 0/0/0, продления 0/0/0'));
 const expired = await simulate(script, 'up', 130);
 assert.equal(expired.starts, 1);
 assert.equal(expired.keeps, 0);
 assert.ok(expired.stopped);
+assert.ok(expired.diagnostics.includes('пуск 1/1/1, продления 1/1/0'));
+assert.ok(expired.diagnostics.includes('Ответ прибора: expired'));
 console.log('BLE jog hold, release, blur, lost capture, disconnect, and lease expiry passed');
