@@ -94,7 +94,15 @@ async function request(action,value='',extra={},quiet=false,jog=null){
 function queueSetting(action,value){settingsPending=settingsPending.then(()=>request(action,value));return settingsPending;}
 function pair(a,b,action){for(const [x,y] of [[a,b],[b,a]]){$(x).addEventListener('input',()=>{if($(x).value!=='')$(y).value=$(x).value;});$(x).addEventListener('change',()=>{if($(x).checkValidity())queueSetting(action,$(x).value);else $('cmdError').textContent='Скорость вне диапазона';});}}
 pair('lr','ln','liftSpeed');pair('wr','wn','workSpeed');
-for(const a of ['setUp','setDown','goUp','goDown'])$(a).onclick=async()=>{release();await settingsPending;await request(a);};
+
+for(const a of ['goUp','goDown'])$(a).onclick=async()=>{release();await settingsPending;await request(a);};
+for(const a of ['setUp','setDown'])$(a).onclick=async()=>{
+ if(finitePending)return;
+ release();
+ finitePending=true;renderFiniteJog(lastState);
+ try{await settingsPending;await request(a);}
+ finally{finitePending=false;finiteNeedsSnapshot=true;renderFiniteJog(lastState);}
+};
 $('stop').onclick=async()=>{if(hosted&&bleConnected()){stopPending=true;bleEpoch++;release('СТОП на сайте');try{await bleQueue.catch(()=>{});await bleStop.writeValueWithResponse(encoder.encode('!'));text('cmdError','СТОП отправлен. Проверьте остановку на приборе.');}catch{text('cmdError','СТОП не подтверждён: нажмите физическую кнопку X.');}finally{stopPending=false;initial=true;}}else{release('СТОП на сайте');request('stop');}};$('direction').onchange=()=>queueSetting('direction',$('direction').value);$('rotorTest').onclick=async()=>{await settingsPending;if($('testRPM').reportValidity())request('rotorTest',$('testRPM').value);};
 // One start per press. Renewal never starts a stopped jog.
 function renderJog(h){
@@ -156,16 +164,23 @@ function renderFiniteJog(d){
  const supported=hosted&&bleConnected()&&finiteSnapshotEpoch===bleEpoch&&Number.isInteger(d?.finiteJogTicket)&&d.finiteJogTicket>0;
  $('finiteJog').hidden=!supported;
  if(!supported)return;
+ const setup=!d.bounds&&d.finiteSetupJog===true;
  const busy=finitePending||finiteNeedsSnapshot||traceBusy||reportBusy||stopPending||!!held;
- const ready=d.state==='idle'&&!d.moving&&d.rotor===0&&d.bounds;
+ const ready=(d.state==='idle'||(setup&&d.state==='wifi'))&&!d.moving&&d.rotor===0&&(d.bounds||setup);
  const direction=$('finiteDirection').value;
  const steps=Number($('finiteCountChoice').value==='custom'?$('finiteSteps').value:$('finiteCountChoice').value);
- const room=direction==='up'?d.position:d.height-d.position;
- const inside=Number.isInteger(steps)&&steps>0&&steps<=room;
- $('finiteStart').disabled=busy||!ready||!direction||!inside||!$('finiteRPM').checkValidity();
- text('finiteStatus',busy?'Получение состояния прибора…':!d.bounds?'Подтвердите границы Set Up и Set Down.':
-  !ready?'Дождитесь остановки прибора.':!direction?'Выберите направление.':
-  !inside?'Ход в этом направлении ограничен '+Math.max(0,room)+' командными шагами.':'');
+ const low=setup?(d.setupTop??-320000):0;
+ const high=setup?(d.setupBottom??320000):d.height;
+ const room=direction==='up'?d.position-low:high-d.position;
+ const maxSteps=setup?1000:320000,maxRPM=setup?37.5:120;
+ const rpm=Number($('finiteRPM').value);
+ $('finiteSteps').max=maxSteps;$('finiteRPM').max=maxRPM;
+ const inside=d.position>=low&&d.position<=high&&Number.isInteger(steps)&&steps>0&&steps<=Math.min(room,maxSteps);
+ const validRPM=rpm>=1&&rpm<=maxRPM&&$('finiteRPM').checkValidity();
+ $('finiteStart').disabled=busy||!ready||!direction||!inside||!validRPM;
+ text('finiteStatus',busy?'Получение состояния прибора…':!ready?(d.bounds||setup?'Дождитесь остановки прибора.':'Подтвердите границы Set Up и Set Down.'):
+  !direction?'Выберите направление.':!inside?'Ход в этом направлении ограничен '+Math.max(0,Math.min(room,maxSteps))+' командными шагами.':
+  !validRPM?'Укажите скорость от 1 до '+String(maxRPM).replace('.',',')+' об/мин.':setup?'Настройка границ: до 1000 шагов, не выше 37,5 об/мин.':'');
 }
 $('finiteCountChoice').onchange=()=>{
  $('finiteCustom').hidden=$('finiteCountChoice').value!=='custom';
@@ -231,7 +246,8 @@ const measuring=!d.refRun&&['lower','zero','ramp','settle','measure','return'].i
 text('measureStatus',measuring?(states[d.state]??d.state)+(d.state==='measure'?' · '+Math.min(10,Math.floor(d.elapsed/1000))+'/10 с':''):(d.measureFinished?(d.measureReason||'Промер завершён'):'Ожидание запуска'));
 $('measureProgress').value=!d.refRun&&d.state==='measure'?Math.min(10,d.elapsed/1000):(!d.refRun&&d.measureAccepted?10:(!d.refRun&&d.measureFinished?Math.min(10,d.measureSeconds||0):0));
 text('measureQuality',Number.isFinite(d.viscosity)&&d.viscosity<0?'Обратный знак: число сохранено как диагностическая оценка, не физическая вязкость.':'');
-text('boundsTag',d.bounds?'Границы заданы':'Настройка');text('heightStatus',d.bounds?'Позиция '+d.position+' / '+d.height+' шагов.':'Позиция '+d.position+' шагов. '+(d.settingLower?'Выставьте рабочую глубину и нажмите Set Down.':'Выставьте верх и нажмите Set Up.'));$('goUp').disabled=$('goDown').disabled=!d.bounds||d.moving||d.state!=='idle';
+const setupHint=d.finiteSetupJog===true?(d.setupTop==null?(d.setupBottom==null?'Выставьте любую границу: Set Up или Set Down.':'Низ сохранён. Выставьте верх и нажмите Set Up.'):'Верх сохранён. Выставьте низ и нажмите Set Down.'):(d.settingLower?'Выставьте рабочую глубину и нажмите Set Down.':'Выставьте верх и нажмите Set Up.');
+text('boundsTag',d.bounds?'Границы заданы':'Настройка');text('heightStatus',d.bounds?'Позиция '+d.position+' / '+d.height+' шагов.':'Позиция '+d.position+' шагов. '+setupHint);$('goUp').disabled=$('goDown').disabled=!d.bounds||d.moving||d.state!=='idle';
 text('calReady',d.fluidValid?(d.qualityWarnings?'Сохранена · экспериментальная':'Калибровка есть'):(d.refFinished?'Не активирована · см. причину':'Нет калибровки'));text('range',d.fluidValid?'Диапазон калибровки '+fmt(d.calLo,0)+'–'+fmt(d.calHi,0)+' RPM · эталон '+fmt(d.calRef,1)+' мПа·с при '+fmt(d.calTemp,1)+' °C. Используйте тот же объём и геометрию.':'Сначала выполните калибровку вязкости.');
 text('calStatus',(d.refRun?'Точка '+d.point+'/'+d.pointCount+' · '+(states[d.state]??d.state):'Завершено точек: '+d.refCount+'/'+d.pointCount)+(d.fluidValid?' · отклонение от прямой (справочно) '+fmt(d.calResidual*100,1)+'%' + (d.qualityWarnings?' · '+[d.qualityWarnings&1?'шумный/слабый сигнал':'',d.qualityWarnings&2?'немонотонность':'',d.qualityWarnings&4?'нелинейность':''].filter(Boolean).join(', '):''):''));let part=d.state==='measure'?.4+.6*Math.min(1,d.elapsed/(d.duration*1000)):d.state==='settle'?.4*Math.min(1,d.elapsed/(d.settle*1000)):0;$('progress').value=d.refRun?100*(d.point-1+part)/d.pointCount:100*d.refCount/d.pointCount;if(!d.refRun&&d.refFinished&&d.refReason)text('calStatus',d.refReason+(d.fluidValid&&!d.refAccepted?' · действует прежняя калибровка':''));
 if(!$('calibration').hidden)drawRefCurve(d.points);
