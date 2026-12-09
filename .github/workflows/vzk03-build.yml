@@ -152,7 +152,9 @@ jobs:
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.bootloader.bin" ci-output/usb-flash/bootloader.bin
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.partitions.bin" ci-output/usb-flash/partitions.bin
           cp "$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.10/tools/partitions/boot_app0.bin" ci-output/usb-flash/boot_app0.bin
-          cp -a "$src" ci-output/source
+          mkdir -p ci-output/source
+          cp -a "$src" ci-output/source/
+          test -f ci-output/source/viscometer/viscometer.ino
           cat > ci-output/usb-flash/README.txt <<'EOF'
           Experimental VZK03 ESP32 build. Disconnect motor power and export reports first.
           Save a full 4 MB backup using esptool before changing partitions.

@@ -54,37 +54,94 @@ struct ServerCallbacks:BLEServerCallbacks{
 };
 }
 namespace BleBridge {
-constexpr uint32_t STARTING_MARKER = 0x565A4B42;
+constexpr uint32_t STARTUP_MAGIC = 0x565A4B00;
 constexpr uint32_t STARTUP_WINDOW_MS = 10000;
-// Retain an interrupted start across software resets without writing to NVS.
-RTC_NOINIT_ATTR uint32_t startupMarker;
+enum StartupStage : uint8_t {
+ Mutex, Controller, Authentication, Capability, KeySize, InitKey, RespKey, PassKey, Encryption, Server, Service, Stop, Rx, Tx, Permissions, ServiceStart, Advertiser, AdvertisingConfig, AdvertisingStart, StartupWindow, StageCount
+};
+constexpr const char* STAGE_NAMES[] = {
+ "mutex create",
+ "BLEDevice::init",
+ "security authentication mode",
+ "security IO capability",
+ "security key size",
+ "security initiator keys",
+ "security responder keys",
+ "security passkey",
+ "security encryption level",
+ "GATT server create",
+ "GATT service create",
+ "STOP characteristic create",
+ "RX characteristic create",
+ "TX characteristic create",
+ "GATT permissions and callbacks",
+ "GATT service start",
+ "advertiser get",
+ "advertising configure",
+ "advertising start",
+ "post-advertising startup window"
+};
+static_assert(sizeof(STAGE_NAMES) / sizeof(STAGE_NAMES[0]) == StageCount);
+// A single RTC word keeps the marker and last entered stage together across resets.
+RTC_NOINIT_ATTR volatile uint32_t startupMarker;
 uint32_t advertisingSince = 0;
 bool started = false;
 
+void recordStage(StartupStage stage) {
+ startupMarker = STARTUP_MAGIC | stage;
+ __sync_synchronize();
+ Serial.printf("BLE: enter %u %s\n", static_cast<unsigned>(stage), STAGE_NAMES[stage]);
+}
+
 const char* begin() {
+ recordStage(Mutex);
  mutex = xSemaphoreCreateMutex();
  if (!mutex) return "mutex";
+ recordStage(Controller);
  if (!BLEDevice::init(apName)) return "controller";
- BLESecurity::setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);BLESecurity::setCapability(ESP_IO_CAP_OUT);BLESecurity::setKeySize(16);BLESecurity::setInitEncryptionKey();BLESecurity::setRespEncryptionKey();BLESecurity::setPassKey(true,pairPin);BLESecurity::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_MITM);
+ recordStage(Authentication);
+ BLESecurity::setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);
+ recordStage(Capability);
+ BLESecurity::setCapability(ESP_IO_CAP_OUT);
+ recordStage(KeySize);
+ BLESecurity::setKeySize(16);
+ recordStage(InitKey);
+ BLESecurity::setInitEncryptionKey();
+ recordStage(RespKey);
+ BLESecurity::setRespEncryptionKey();
+ recordStage(PassKey);
+ BLESecurity::setPassKey(true,pairPin);
+ recordStage(Encryption);
+ BLESecurity::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_MITM);
+ recordStage(Server);
  device = BLEDevice::createServer();
  if (!device) return "server";
+ recordStage(Service);
  BLEService* service = device->createService(SERVICE);
  if (!service) return "service";
+ recordStage(Stop);
  auto* stop = service->createCharacteristic(STOP, BLECharacteristic::PROPERTY_WRITE);
+ recordStage(Rx);
  auto* rx = service->createCharacteristic(BleBridge::RX, BLECharacteristic::PROPERTY_WRITE);
+ recordStage(Tx);
  tx = service->createCharacteristic(BleBridge::TX, BLECharacteristic::PROPERTY_READ);
  if (!stop || !rx || !tx) return "characteristics";
+ recordStage(Permissions);
  stop->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);
  stop->setCallbacks(new StopCallbacks());
  rx->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);tx->setAccessPermissions(ESP_GATT_PERM_READ_ENC_MITM);
  rx->setCallbacks(new RxCallbacks());
  tx->setValue("P");
+ recordStage(ServiceStart);
  if (!service->start()) return "service start";
  device->setCallbacks(new ServerCallbacks());
+ recordStage(Advertiser);
  auto* ad = BLEDevice::getAdvertising();
  if (!ad) return "advertiser";
+ recordStage(AdvertisingConfig);
  ad->addServiceUUID(SERVICE);
  ad->setScanResponse(true);
+ recordStage(AdvertisingStart);
  return ad->start() ? nullptr : "advertising start";
 }
 }
@@ -92,23 +149,27 @@ const char* begin() {
 void startBle() {
  using namespace BleBridge;
  const auto reset = esp_reset_reason();
- if (reset != ESP_RST_POWERON && reset != ESP_RST_BROWNOUT && startupMarker == STARTING_MARKER) {
-  Serial.printf("BLE: startup skipped after reset (%d); power-cycle to retry\n", static_cast<int>(reset));
+ const uint32_t previous = startupMarker;
+ const unsigned stage = previous & 0xff;
+ if (reset != ESP_RST_POWERON && reset != ESP_RST_BROWNOUT &&
+     (previous & 0xffffff00U) == STARTUP_MAGIC && stage < StageCount) {
+  Serial.printf("BLE: startup skipped after reset (%d); last entered stage=%u %s; power-cycle to retry\n",
+                static_cast<int>(reset), stage, STAGE_NAMES[stage]);
   return;
  }
- startupMarker = STARTING_MARKER;
  Serial.printf("BLE: starting; free heap=%u\n", static_cast<unsigned>(ESP.getFreeHeap()));
  if (const char* error = begin()) {
   startupMarker = 0;
   Serial.printf("BLE: startup failed at %s\n", error);
   return;
  }
+ recordStage(StartupWindow);
  advertisingSince = millis();
  started = true;
  Serial.println("BLE: advertising requested");
 }
 void bleServiceLoop(){using namespace BleBridge;if(!started)return;
- if (startupMarker == STARTING_MARKER && millis() - advertisingSince >= STARTUP_WINDOW_MS) {
+ if (startupMarker && millis() - advertisingSince >= STARTUP_WINDOW_MS) {
   startupMarker = 0;
   Serial.println("BLE: startup window completed");
  }
