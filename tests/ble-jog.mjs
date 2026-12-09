@@ -14,7 +14,7 @@ async function simulate(src,event,latency){
  const performance={now:()=>now};
  const nativeFetch=()=>{throw Error('Unexpected HTTP');},hosted=true;
  let held=null,lastJog=null,lastState={notice:'Готов',uptimeMs:100},serial=0,settingsPending=Promise.resolve(),traceBusy=false,reportBusy=false;
- const text=()=>{};let initial,lastCount,shownRef,shownMeasure;
+ const text=()=>{},renderOta=()=>{};let otaStateAt;let initial,lastCount,shownRef,shownMeasure;
  class URL{
   constructor(path){this.pathname=path;this.searchParams=new URLSearchParams();}
  }
@@ -172,3 +172,46 @@ app.refresh();
 assert.equal(finiteRequests.length,1);
 assert.ok(!finiteControls.finiteStart.disabled);
 console.log('Finite jog form capability, boundaries, and single submission passed');
+
+const otaLogic = script.slice(script.indexOf('function otaVersion('),script.indexOf('function currentOtaStatus('));
+const {otaVersion,parseOtaManifest,otaAvailability}=new Function(otaLogic+'return {otaVersion,parseOtaManifest,otaAvailability};')();
+const target='vzk03-esp32-tmc2209-4m';
+const manifestText='3.3.10\n2000000\n'+'a'.repeat(64)+'\n'+target+'\n';
+const manifest=parseOtaManifest(manifestText);
+const device={firmwareVersion:'3.3.9-TMC2209-FINITE-JOG',hardwareVariant:target,otaVerified:true,
+ state:'idle',moving:false,rotor:0,bounds:true,position:0,wifiConnected:true};
+const fresh={connected:true,fresh:true,busy:false};
+assert.ok(otaVersion('3.3.10')>otaVersion('3.3.9'));
+assert.equal(otaVersion('3.3.10-beta'),null);
+assert.equal(otaVersion('3.3.1000'),null);
+assert.equal(otaAvailability(device,manifest,fresh),'');
+assert.ok(otaAvailability({...device,firmwareVersion:'3.3.10-TMC2209'},manifest,fresh));
+assert.ok(otaAvailability({...device,hardwareVariant:'other-board'},manifest,fresh));
+assert.ok(otaAvailability(device,null,fresh));
+assert.equal(parseOtaManifest(manifestText.replace(target,'')),null);
+assert.equal(parseOtaManifest(manifestText.replace('2000000','9999999')),null);
+assert.ok(otaAvailability(device,manifest,{...fresh,connected:false}));
+assert.ok(otaAvailability(device,manifest,{...fresh,fresh:false}));
+assert.ok(otaAvailability(device,manifest,{...fresh,busy:true}));
+assert.ok(otaAvailability({...device,moving:true},manifest,fresh));
+assert.ok(otaAvailability({...device,rotor:1},manifest,fresh));
+assert.ok(otaAvailability({...device,position:1},manifest,fresh));
+assert.ok(otaAvailability({...device,wifiConnected:false},manifest,fresh));
+assert.ok(otaAvailability({...device,otaVerified:false},manifest,fresh));
+
+const source=script.slice(script.indexOf('async function startOta('),script.indexOf("$('otaTop').onclick"));
+const runClick=new Function('initialReason','reasonAfterRefresh','confirmed','simulateDisconnect',`
+ let otaBusy=false,checks=0,sends=0,otaManifest={version:'3.3.10'};
+ const currentOtaStatus=()=>++checks===1?initialReason:checks===2?reasonAfterRefresh:simulateDisconnect?'Disconnected':'';
+ const renderOta=()=>{},refreshOtaManifest=async()=>{},text=()=>{};
+ const confirm=()=>confirmed;
+ const request=async action=>{if(action==='ota')++sends;return true;};
+ ${source}
+ return startOta().then(()=>sends);
+`);
+assert.equal(await runClick('No manifest','',true,false),0);
+assert.equal(await runClick('','Manifest unavailable',true,false),0);
+assert.equal(await runClick('','',true,true),0);
+assert.equal(await runClick('','',false,false),0);
+assert.equal(await runClick('','',true,false),1);
+console.log('OTA version, hardware, manifest, telemetry and command gating passed');

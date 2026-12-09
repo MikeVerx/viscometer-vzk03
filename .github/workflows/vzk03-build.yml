@@ -114,6 +114,7 @@ jobs:
           fi
           g++ -std=c++17 -Wall -Wextra -Werror firmware/v3/finite_jog_test.cpp -o "$RUNNER_TEMP/finite_jog_test"
           "$RUNNER_TEMP/finite_jog_test" | tee ci-output/finite-jog-test.log
+          node tests/ble-jog.mjs | tee ci-output/web-test.log
           mkdir -p "$RUNNER_TEMP/vzk-build"
           arduino-cli compile --fqbn "$FQBN" --build-property upload.maximum_size=2031616 --output-dir "$RUNNER_TEMP/vzk-build" "$src" 2>&1 | tee ci-output/firmware-build.log
           python3 - "$src" "$RUNNER_TEMP/vzk-build" <<'PY'
@@ -142,7 +143,10 @@ jobs:
           name = f'vzk03-{version}.bin'
           (out/name).write_bytes(data)
           sha = hashlib.sha256(data).hexdigest()
-          (out/'manifest.txt').write_text(f'{version}\n{len(data)}\n{sha}\n')
+          target = re.search(r'OTA_HARDWARE\[\]\s*=\s*"([a-z0-9-]+)"', (src/'config.h').read_text())
+          if not target:
+              raise SystemExit('Missing OTA hardware variant')
+          (out/'manifest.txt').write_text(f'{version}\n{len(data)}\n{sha}\n{target.group(1)}\n')
           (out/'STATUS.txt').write_text('UNVALIDATED OTA CANDIDATE. Do not publish until hardware testing and explicit approval.\n')
           print(f'{name}: {len(data)} bytes / {parts[0,16][1]} bytes, SHA-256 {sha}')
           PY

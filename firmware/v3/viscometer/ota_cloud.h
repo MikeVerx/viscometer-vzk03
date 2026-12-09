@@ -19,7 +19,7 @@ bool hashValid(const String& s){if(s.length()!=64)return false;for(unsigned i=0;
 bool downloadManifest(String& v,size_t& bytes,String& digest){
  WiFiClientSecure tls;tls.setCACert(OTA_ROOTS);HTTPClient http;http.setConnectTimeout(8000);http.setTimeout(8000);http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);http.useHTTP10(true);
  if(!http.begin(tls,String(BASE)+"manifest.txt"))return false;int rc=http.GET(),size=http.getSize();if(rc!=200||size<=0||size>200){http.end();return false;}String s=http.getString();http.end();if((int)s.length()!=size)return false;
- int a=s.indexOf('\n'),b=s.indexOf('\n',a+1);if(a<1||b<=a)return false;v=s.substring(0,a);v.trim();String n=s.substring(a+1,b);n.trim();digest=s.substring(b+1);digest.trim();double d;unsigned long ver;if(!version(v,ver)||!parseNum(n,d)||floor(d)!=d||d<65536||d>SLOT||!hashValid(digest))return false;bytes=(size_t)d;return true;
+ int a=s.indexOf('\n'),b=s.indexOf('\n',a+1),c=s.indexOf('\n',b+1);if(a<1||b<=a||c<=b)return false;v=s.substring(0,a);v.trim();String n=s.substring(a+1,b);n.trim();digest=s.substring(b+1,c);digest.trim();String target=s.substring(c+1);target.trim();if(target!=OTA_HARDWARE)return false;double d;unsigned long ver;if(!version(v,ver)||!parseNum(n,d)||floor(d)!=d||d<65536||d>SLOT||!hashValid(digest))return false;bytes=(size_t)d;return true;
 }
 String flash(const String& v,size_t bytes,const String& digest){
  const esp_partition_t* part=esp_ota_get_next_update_partition(nullptr);if(!part||bytes>part->size)return "OTA: нет подходящего второго раздела";
@@ -36,6 +36,7 @@ String flash(const String& v,size_t bytes,const String& digest){
 }
 }
 void otaServiceLoop(){using namespace OtaCloud;{Guard g;if(!otaGo||state!=OTA_RUNNING)return;otaGo=false;}
+ if(!otaReleaseSupported()){otaResult("OTA отключено: требуется проверка подписи и отката");return;}
  if(canceled()){otaResult("OTA отменено");return;}if(WiFi.status()!=WL_CONNECTED){otaResult("OTA: подключите домашний Wi-Fi");return;}
  // A valid clock is required for TLS certificate dates. No insecure TLS fallback.
  configTime(0,0,"pool.ntp.org","time.cloudflare.com");uint32_t start=millis();while(time(nullptr)<1700000000&&millis()-start<20000&&!canceled())delay(100);
