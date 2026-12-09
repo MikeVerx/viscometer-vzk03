@@ -51,11 +51,12 @@ def main() -> None:
             "bootloader.bin": (args.build / "viscometer.ino.bootloader.bin").read_bytes(),
             "partitions.bin": (args.build / "viscometer.ino.partitions.bin").read_bytes(),
             "boot_app0.bin": args.boot_app0.read_bytes(),
-            "web/index.html": (ROOT / "docs/index.html").read_bytes(),
             "USB_INSTALL_RU.md": (SOURCE / "USB_INSTALL_RU.md").read_bytes(),
             "Sign-Vzk03Manifest.ps1": (SOURCE / "Sign-Vzk03Manifest.ps1").read_bytes(),
             "BUILD_MODE.txt": (args.mode + "\n").encode(),
         }
+        for name in ("index.html", "manifest.webmanifest", "icon.svg", "sw.js"):
+            archive[f"web/{name}"] = (ROOT / "docs" / name).read_bytes()
         app = archive["application.bin"]
         check_layout(archive["partitions.bin"])
         if not (65536 <= len(app) <= 0x1F0000 and app[0] == 0xE9):

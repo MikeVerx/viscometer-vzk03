@@ -175,7 +175,7 @@ jobs:
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.partitions.bin" ci-output/usb-flash/partitions.bin
           cp "$HOME/.arduino15/packages/esp32/hardware/esp32/3.3.10/tools/partitions/boot_app0.bin" ci-output/usb-flash/boot_app0.bin
           mkdir -p ci-output/usb-flash/web
-          cp docs/index.html ci-output/usb-flash/web/
+          cp docs/index.html docs/manifest.webmanifest docs/icon.svg docs/sw.js ci-output/usb-flash/web/
           cp firmware/v3/USB_INSTALL_RU.md firmware/v3/Sign-Vzk03Manifest.ps1 ci-output/usb-flash/
           printf '%s\n' "$VZK03_BUILD_MODE" > ci-output/usb-flash/BUILD_MODE.txt
           if [[ "$VZK03_BUILD_MODE" == release ]]; then
