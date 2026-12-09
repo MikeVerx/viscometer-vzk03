@@ -464,7 +464,6 @@ void serialCommands(){while(Serial.available()){char c=Serial.read();if(c=='\r'|
 void networkTask(void*){
 #if !defined(VZK_HOST_TEST) && VZK_ENABLE_BLE
  startBle();
- otaBootTransportReady.store(BleBridge::started);
 #elif !defined(VZK_HOST_TEST)
  otaBootTransportReady.store(localWebEnabled);
 #endif
@@ -472,6 +471,8 @@ void networkTask(void*){
 #ifndef VZK_HOST_TEST
 #if VZK_ENABLE_BLE
  bleServiceLoop();
+ if(otaBootMotionLocked.load()&&BleBridge::started&&millis()-BleBridge::advertisingSince>=BleBridge::STARTUP_WINDOW_MS)
+  otaBootTransportReady.store(true);
 #endif
  otaServiceLoop();
 #endif

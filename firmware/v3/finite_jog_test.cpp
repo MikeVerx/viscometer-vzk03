@@ -14,12 +14,14 @@ static int risingEdges(StepClock& clock, unsigned tickLimit) {
 int main() {
   assert(otaFirstBootDecision(999,true,true,true)==OtaFirstBoot::Wait);
   assert(otaFirstBootDecision(1000,true,true,true)==OtaFirstBoot::Confirm);
-  assert(otaFirstBootDecision(11999,true,true,true)==OtaFirstBoot::Confirm);
-  assert(otaFirstBootDecision(11999,false,true,true)==OtaFirstBoot::Wait);
-  assert(otaFirstBootDecision(11999,true,false,true)==OtaFirstBoot::Wait);
-  assert(otaFirstBootDecision(11999,true,true,false)==OtaFirstBoot::Wait);
-  assert(otaFirstBootDecision(12000,true,true,true)==OtaFirstBoot::Rollback);
-  assert(otaFirstBootDecision(12000,false,false,false)==OtaFirstBoot::Rollback);
+  assert(otaFirstBootDecision(10000,true,false,true)==OtaFirstBoot::Wait);
+  assert(otaFirstBootDecision(12000,true,true,true)==OtaFirstBoot::Confirm);
+  assert(otaFirstBootDecision(19999,true,true,true)==OtaFirstBoot::Confirm);
+  assert(otaFirstBootDecision(19999,false,true,true)==OtaFirstBoot::Wait);
+  assert(otaFirstBootDecision(19999,true,false,true)==OtaFirstBoot::Wait);
+  assert(otaFirstBootDecision(19999,true,true,false)==OtaFirstBoot::Wait);
+  assert(otaFirstBootDecision(20000,true,true,true)==OtaFirstBoot::Rollback);
+  assert(otaFirstBootDecision(20000,false,false,false)==OtaFirstBoot::Rollback);
   std::puts("OTA first boot confirmation and timeout passed");
   assert(finiteJogFits(-1,100,120,100,250));
   assert(finiteJogFits(1,150,1,100,250));
