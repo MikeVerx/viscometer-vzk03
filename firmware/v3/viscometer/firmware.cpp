@@ -49,7 +49,8 @@ FiniteJogTicket finiteJogTicket;
 bool otaGo=false,otaCancel=false;unsigned otaPct=0;
 uint32_t stateAt=0,lastDraw=0,lastRaw=0,sampleSeq=0,usedSeq=0;
 float rotorTarget=100,testRPM=10,setupRPM=DEFAULT_SETUP_RPM,workRPM=DEFAULT_WORK_RPM,rotorActual=0,mass=NAN,deltaGrams=NAN,result=NAN;
-long raw=0,emptyRaw=0,workHeight=0;bool homed=false,heightValid=false,settingLower=false,reverseRotor=false,storageOK=false;
+long raw=0,emptyRaw=0,workHeight=0,setupLowerAt=0;
+bool homed=false,setupLowerKnown=false,heightValid=false,settingLower=false,reverseRotor=false,storageOK=false;
 int32_t scaleOffset=DEFAULT_SCALE_OFFSET;float scaleFactor=DEFAULT_SCALE_FACTOR;
 struct ScaleCal{int32_t offset;float factor;};
 struct FluidCal {uint32_t magic;double k,noise;float lo,hi,ref,temp,residual;int32_t height;uint8_t reverse,pointsCount;uint16_t settle,duration;RefPoint points[MAX_POINTS];};
@@ -94,12 +95,13 @@ long stepsLeft(){portENTER_CRITICAL(&mux);long p=clockZ.remaining;portEXIT_CRITI
 bool moving(){return stepsLeft()>0;}
 void stopLift(){portENTER_CRITICAL(&mux);clockZ.remaining=0;clockZ.lease=0;clockZ.expired=false;portEXIT_CRITICAL(&mux);owner=NONE;jogToken=0;moveRate=0;if(!HOLD_LIFT)digitalWrite(LIFT_E,HIGH);}
 void reanchor(){stopLift();portENTER_CRITICAL(&mux);position=0;portEXIT_CRITICAL(&mux);homed=true;}
+void forgetZReferences(){homed=false;setupLowerKnown=false;}
 uint32_t ticksFor(uint32_t ms){return ms*(TICK_HZ/1000);}
 void renewLift(uint32_t ms){portENTER_CRITICAL(&mux);if(clockZ.remaining>0&&!clockZ.expired)clockZ.lease=ticksFor(ms);portEXIT_CRITICAL(&mux);}
 bool liftMove(int dir,long steps,float rpm,Owner who,uint32_t token=0){
   if(!storageOK||!liftTimer||moving()||rotorActual>0||steps<=0||rpm<1||rpm>LIFT_MAX)return false;
   // Counted envelope. Before Set Up it is relative to power-on; it is not a physical limit.
-  long p=pos();long minPos=homed?0:-MAX_TRAVEL,maxPos=homed&&heightValid&&!settingLower?workHeight:MAX_TRAVEL;
+  long p=pos();long minPos=homed?0:-MAX_TRAVEL,maxPos=setupLowerKnown?setupLowerAt:MAX_TRAVEL;
   long room=dir<0?p-minPos:maxPos-p;if(room<=0)return false;steps=min(steps,room);
   stopLift();delayMicroseconds(30);digitalWrite(LIFT_D,dir<0?UP_LEVEL:!UP_LEVEL);digitalWrite(LIFT_E,LOW);delayMicroseconds(10);
   targetRate=(uint32_t)lroundf(rpm*STEPS_PER_REV/60.0f);moveRate=min(targetRate,(uint32_t)200);peakLiftRate=moveRate;lastRamp=millis();
@@ -146,7 +148,7 @@ bool rotor(float rpm){
 void enter(State s){state=s;stateAt=millis();}
 void halt(const String& reason,bool fault){
  if(refRun&&!refMeta.finished){refMeta.finished=true;refReason=reason+(fluidValid?String("; прежняя калибровка сохранена"):String("; активной калибровки нет"));}else if(!refRun&&measureMeta.id&&!measureMeta.finished&&(state==LOWER||state==ZERO||state==RAMP||state==SETTLE||state==MEASURE)){measureMeta.finished=true;measureReason=reason;}
- bool interruptedAuto=owner==AUTO_MOVE&&moving();rotorStop();stopLift();if(interruptedAuto)homed=false;refRun=false;errorText=fault?reason:String("");notice=reason;enter(fault?FAULT:IDLE);}
+ bool interruptedAuto=owner==AUTO_MOVE&&moving();rotorStop();stopLift();if(interruptedAuto)forgetZReferences();refRun=false;errorText=fault?reason:String("");notice=reason;enter(fault?FAULT:IDLE);}
 void fail(const String& msg){halt(msg,true);}
 void abortRun(){finiteJogTicket.invalidate();halt("Остановлено",false);}
 void invalidateFluid(){fluidValid=false;fluidWarnings=0;result=NAN;if(storageOK)prefs.remove("fluid32");}
@@ -161,9 +163,36 @@ void telemetrySample(uint32_t now,long value){
 void readScale(){if(!scale.is_ready())return;raw=scale.read();lastRaw=millis();++sampleSeq;mass=(raw-scaleOffset)/scaleFactor;telemetrySample(lastRaw,raw);}
 bool sample(Stats& s){if(sampleSeq==usedSeq||!rawOK())return false;usedSeq=sampleSeq;s.push(raw);return true;}
 bool idleForSetup(){return state==IDLE||state==WIFI_CHECK||state==WIFI_BANNER||state==FAULT;}
-bool setUp(bool restore=false){if(!idleForSetup()&&state!=CAL_HOME&&state!=REF_HOME)return false;if(moving()||rotorActual>0)return false;reanchor();settingLower=!restore||!heightValid;enter(IDLE);notice=settingLower?"Верх сохранён. Выставьте низ.":"Верх подтверждён";return true;}
-bool setDown(){if((state!=IDLE&&state!=CAL_HEIGHT)||!homed||moving()||rotorActual>0||!storageOK)return false;long p=pos();if(p<=0||p>MAX_TRAVEL)return false;if(prefs.putLong("heightTMC",p)!=sizeof(long))return false;bool changed=!heightValid||workHeight!=p;if(changed)invalidateFluid();workHeight=p;heightValid=true;settingLower=false;notice=changed?"Границы заданы; требуется калибровка вязкости":"Границы заданы; калибровка сохранена";enter(IDLE);return true;}
-bool boundsReady(){return homed&&heightValid&&!settingLower&&pos()>=0&&pos()<=workHeight;}
+static_assert(SETUP_JOG_MAX_RPM <= LIFT_SETUP_MAX, "Setup jog exceeds the setup lift speed limit");
+ZReferences zReferences(){return {homed,setupLowerKnown,(int32_t)setupLowerAt};}
+bool saveZSpan(long span,bool& changed){
+ changed=!heightValid||workHeight!=span;
+ if(!changed)return true;
+ if(!storageOK||prefs.putLong("heightTMC",span)!=sizeof(long))return false;
+ invalidateFluid();workHeight=span;heightValid=true;return true;
+}
+bool setUp(bool restore=false){
+ if(!idleForSetup()&&state!=CAL_HOME&&state!=REF_HOME)return false;
+ if(moving()||rotorActual>0)return false;
+ auto refs=planSetUp(zReferences(),pos(),MAX_TRAVEL);
+ if(!refs.ok)return false;
+ // The legacy explicit restore command reuses the saved span, not a stored coordinate.
+ if(!refs.next.lower&&restore&&heightValid){refs.next.lower=true;refs.next.lowerAt=workHeight;}
+ bool changed=false;
+ if(refs.next.lower&&!saveZSpan(refs.next.lowerAt,changed))return false;
+ reanchor();setupLowerKnown=refs.next.lower;setupLowerAt=refs.next.lowerAt;settingLower=!setupLowerKnown;
+ enter(IDLE);notice=changed?"Верх изменён; требуется калибровка вязкости":setupLowerKnown?"Верх сохранён, низ не изменён":"Верх сохранён. Выставьте низ.";return true;
+}
+bool setDown(){
+ if((state!=IDLE&&state!=CAL_HEIGHT&&state!=WIFI_BANNER)||moving()||rotorActual>0||!storageOK)return false;
+ const auto refs=planSetDown(zReferences(),pos(),MAX_TRAVEL);
+ if(!refs.ok)return false;
+ bool changed=false;
+ if(refs.next.upper&&!saveZSpan(refs.next.lowerAt,changed))return false;
+ setupLowerKnown=true;setupLowerAt=refs.next.lowerAt;settingLower=false;
+ enter(IDLE);notice=!refs.next.upper?"Низ сохранён до выключения. Выставьте верх.":changed?"Низ изменён; требуется калибровка вязкости":"Низ сохранён, верх не изменён";return true;
+}
+bool boundsReady(){const auto p=pos();return homed&&setupLowerKnown&&heightValid&&!settingLower&&p>=0&&p<=workHeight;}
 float jogRPM(){return boundsReady()?workRPM:setupRPM;}
 bool jog(int d,Owner who,uint32_t token=0){if(!idleForSetup()&&state!=CAL_HOME&&state!=CAL_HEIGHT&&state!=REF_HOME)return false;if(rotorActual>0||moving())return false;if(idleForSetup())enter(IDLE);return liftMove(d,MAX_TRAVEL,jogRPM(),who,token);}
 void startRamp(float target,State s){rampFrom=rotorActual;rampTo=target;rampMs=1000+(uint32_t)(10*fabsf(target-rampFrom));lastRotorUpdate=millis()-30;enter(s);}
@@ -231,10 +260,10 @@ void cycle(){
     if(expired){stopLift();notice="Ход по шагам остановлен: таймер";return;}
     if(remaining<=0){stopLift();notice="Ход по шагам завершён";return;}
   }
-  if(owner!=NONE&&expired){bool automatic=owner==AUTO_MOVE;stopLift();if(automatic){homed=false;fail("Задержка подъёмника");return;}notice="Движение остановлено: удержание потеряно";}
+  if(owner!=NONE&&expired){bool automatic=owner==AUTO_MOVE;stopLift();if(automatic){forgetZReferences();fail("Задержка подъёмника");return;}notice="Движение остановлено: удержание потеряно";}
   if(owner!=NONE&&!moving())stopLift();advanceLift();
-  if(state==LOWER&&!moving()){if(pos()!=workHeight){homed=false;fail("Низ не достигнут");return;}beginZero();return;}
-  if(state==RETURN_HOME&&!moving()){if(pos()!=0){homed=false;fail("Верх не достигнут");return;}lastReturnMs=millis()-returnStarted;enter(IDLE);return;}
+  if(state==LOWER&&!moving()){if(pos()!=workHeight){forgetZReferences();fail("Низ не достигнут");return;}beginZero();return;}
+  if(state==RETURN_HOME&&!moving()){if(pos()!=0){forgetZReferences();fail("Верх не достигнут");return;}lastReturnMs=millis()-returnStarted;enter(IDLE);return;}
   if(state==ZERO||state==RAMP||state==SETTLE||state==MEASURE){if(!scaleSafe()){fail("HX711: сигнал/перегрузка");return;}}
   if(state==ZERO){if(elapsed<TARE_WAIT_MS){usedSeq=sampleSeq;return;}if(elapsed>=TARE_WAIT_MS+TARE_SAMPLE_MS){flushTare();if(!tareStats.n){fail("Нет отсчётов нуля HX711");return;}zeroRaw=tareStats.mean;zeroNoise=tareBlocks.sd();auto& m=refRun?refMeta:measureMeta;m.zero=zeroRaw;m.zeroSD=zeroNoise;if(refRun)refZeroRaw=zeroRaw;startRamp(refRun?speeds[0]:rotorTarget,RAMP);return;}unsigned slot=(elapsed-TARE_WAIT_MS)/1000;if(slot!=tareSlot){flushTare();tareSlot=slot;}if(sample(tareStats))tareBlock.push(raw);return;}
   if(state==RAMP||state==ROTOR_TEST){float f=min(1.0f,elapsed/(float)rampMs);float rpm=max(1.0f,rampFrom+(rampTo-rampFrom)*f);if(f>=1||millis()-lastRotorUpdate>=30){lastRotorUpdate=millis();if(!rotor(rpm)){fail("Ротор не запущен");return;}}if(f>=1){enter(state==ROTOR_TEST?TEST_HOLD:SETTLE);}return;}
@@ -301,7 +330,7 @@ String numeric(double v){return isfinite(v)?String(v,6):String("null");}
 String quoted(const String& v){String s="\"";for(unsigned i=0;i<v.length();i++){char c=v[i];if(c=='"'||c=='\\')s+='\\';if((unsigned char)c>=32)s+=c;}s+='"';return s;}
 String jsonBool(bool b){return b?"true":"false";}
 void live(){String s;{
- Guard g;s.reserve(2480);s="{\"firmwareVersion\":"+quoted(VERSION)+",\"hardwareVariant\":"+quoted(OTA_HARDWARE)+",\"otaVerified\":"+jsonBool(otaReleaseSupported())+",\"finiteJogTicket\":"+String(finiteJogTicket.next)+",\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
+ Guard g;s.reserve(2480);s="{\"firmwareVersion\":"+quoted(VERSION)+",\"hardwareVariant\":"+quoted(OTA_HARDWARE)+",\"otaVerified\":"+jsonBool(otaReleaseSupported())+",\"finiteJogTicket\":"+String(finiteJogTicket.next)+",\"finiteSetupJog\":true,\"setupTop\":"+(homed?String("0"):String("null"))+",\"setupBottom\":"+(setupLowerKnown?String(setupLowerAt):String("null"))+",\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
  ",\"rotor\":"+numeric(rotorActual)+",\"lift\":"+numeric(moving()?moveRate*60.0/STEPS_PER_REV:0)+",\"mass\":"+numeric(scaleFresh()?displayMass:NAN)+",\"delta_g\":"+numeric(deltaGrams)+",\"viscosity\":"+numeric(result)+",\"raw\":"+String(raw)+",\"scaleFresh\":"+jsonBool(scaleFresh())+
  ",\"homed\":"+jsonBool(homed)+",\"heightValid\":"+jsonBool(heightValid)+",\"bounds\":"+jsonBool(boundsReady())+",\"settingLower\":"+jsonBool(settingLower)+",\"position\":"+String(pos())+",\"height\":"+String(workHeight)+",\"moving\":"+jsonBool(moving())+
  ",\"fluidValid\":"+jsonBool(fluidValid)+",\"qualityWarnings\":"+String(fluidWarnings)+",\"reverse\":"+jsonBool(reverseRotor)+",\"refVisc\":"+numeric(refVisc)+",\"refTemp\":"+numeric(refTemp)+",\"target\":"+numeric(rotorTarget)+",\"testRPM\":"+numeric(testRPM)+",\"setupRPM\":"+numeric(setupRPM)+",\"workRPM\":"+numeric(workRPM)+",\"measurementTemp\":"+numeric(measurementTemp)+",\"count\":"+String(count)+",\"point\":"+String(pointIndex+1)+",\"refRun\":"+jsonBool(refRun)+",\"pointCount\":"+String(pointCount)+",\"refCount\":"+String(refCount)+",\"rawCount\":"+String((unsigned)rawCount)+",\"rawComplete\":"+jsonBool(rawComplete)+",\"sampleN\":"+String(pointStats.n)+",\"settle\":"+String(settleMs/1000)+",\"duration\":"+String(measureMs/1000)+",\"measurementDuration\":"+String(SAMPLE_MEASUREMENT_MS/1000)+",\"calLo\":"+numeric(fluidValid?fluid.lo:NAN)+",\"calHi\":"+numeric(fluidValid?fluid.hi:NAN)+",\"calResidual\":"+numeric(fluidValid?fluid.residual:NAN)+",\"calRef\":"+numeric(fluidValid?fluid.ref:NAN)+",\"calTemp\":"+numeric(fluidValid?fluid.temp:NAN)+",\"scaleFactor\":"+String((double)scaleFactor,10)+",\"scaleOffset\":"+String(scaleOffset)+",\"elapsed\":"+String(millis()-stateAt)+",\"speeds\":[";
@@ -360,25 +389,29 @@ String executeCommand(){String a=apiArg("action");double v;uint32_t token;
  if(a=="finiteJog"){
   if(!rpcActive||!tokenArg(token)||!finiteJogTicket.matches(token,rpcBleGeneration,bleActiveGeneration.load()))
     return "Ход по шагам: обновите состояние прибора";
-  if(state!=IDLE||owner!=NONE||moving()||rotorActual>0)return "Прибор занят";
-  if(!boundsReady())return "Сначала подтвердите границы Set Up и Set Down";
+  if((state!=IDLE&&state!=WIFI_BANNER)||owner!=NONE||moving()||rotorActual>0)return "Прибор занят";
+  const bool setup=!boundsReady();
   const String direction=apiArg("value");
   const int dir=direction=="up"?-1:direction=="down"?1:0;
   double steps,rpm;
   if(!dir||!argNum("steps",steps,1,MAX_TRAVEL)||floor(steps)!=steps||
      !argNum("rpm",rpm,1,FINITE_JOG_MAX_RPM))return "Проверьте направление, число шагов и скорость 1–120 об/мин";
-  if(!finiteJogFits(dir,(long)steps,(float)rpm,pos(),workHeight))return "Команда выходит за заданную границу";
+  if(setup&&(steps>SETUP_JOG_MAX_STEPS||rpm>SETUP_JOG_MAX_RPM))return "Настройка: до 1000 шагов и 37,5 об/мин";
+  const auto p=pos();
+  if(!(setup?setupJogFits(dir,(long)steps,(float)rpm,p,zReferences(),MAX_TRAVEL):
+             finiteJogFits(dir,(long)steps,(float)rpm,p,workHeight)))return "Команда выходит за заданную границу";
   finiteJogGeneration=rpcBleGeneration;
   if(!liftMove(dir,(long)steps,(float)rpm,FINITE_JOG))return "Ход по шагам недоступен";
   finiteJogTicket.invalidate();
+  if(state==WIFI_BANNER)enter(IDLE);
   notice="Ход по шагам начат";
   return "";
  }
  if(a=="jogStop"){if(tokenArg(token)&&owner==WEB_JOG&&jogToken==token)stopLift();return "";}
  if(a=="jogKeep"){if(!tokenArg(token)||owner!=WEB_JOG||jogToken!=token||!moving())return "Движение завершено";renewLift(JOG_LEASE_MS);return "";}
  if(a=="jogStart"){if(!tokenArg(token)||(apiArg("value")!="up"&&apiArg("value")!="down"))return "Неверная команда";if(owner!=NONE||moving())return "Уже движется";return jog(apiArg("value")=="up"?-1:1,WEB_JOG,token)?String(""):String("Граница хода или прибор занят");}
- if(a=="setUp")return setUp()?String(""):String("Остановите движение и ротор");
- if(a=="setDown")return setDown()?String(""):String("Сначала Set Up, затем опустите головку и остановитесь");
+ if(a=="setUp")return setUp()?String(""):String("Верх не сохранён: проверьте границы и остановите прибор");
+ if(a=="setDown")return setDown()?String(""):String("Низ не сохранён: проверьте границы и остановите прибор");
  if(a=="dismiss"&&idleForSetup()&&!moving()){enter(IDLE);errorText="";notice="Готов";return "";}
  if(state!=IDLE||moving()||rotorActual>0)return "Прибор занят: остановите текущий цикл";
  if(a=="liftSpeed"&&argNum("value",v,1,LIFT_SETUP_MAX)){setupRPM=v;return "";}

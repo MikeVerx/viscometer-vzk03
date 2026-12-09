@@ -25,6 +25,34 @@ inline bool finiteJogFits(int direction, int32_t steps, float rpm, int32_t posit
   return steps <= (direction < 0 ? position : height - position);
 }
 
+constexpr int32_t SETUP_JOG_MAX_STEPS = 1000;
+constexpr float SETUP_JOG_MAX_RPM = 37.5f;
+
+// Upper is always the zero of the current frame. The lower reference can be
+// marked first in the current boot's frame, then translated when upper is set.
+struct ZReferences { bool upper=false,lower=false; int32_t lowerAt=0; };
+struct ZReferenceEdit { bool ok; ZReferences next; };
+
+constexpr ZReferenceEdit planSetUp(ZReferences refs, int32_t at, int32_t maxTravel) {
+  if (!refs.lower) return {true,{true,false,0}};
+  const int64_t span = int64_t(refs.lowerAt) - at;
+  if (span <= 0 || span > maxTravel) return {false,refs};
+  return {true,{true,true,int32_t(span)}};
+}
+constexpr ZReferenceEdit planSetDown(ZReferences refs, int32_t at, int32_t maxTravel) {
+  if (at < -maxTravel || at > maxTravel || (refs.upper && at <= 0)) return {false,refs};
+  return {true,{refs.upper,true,at}};
+}
+constexpr bool setupJogFits(int direction, int32_t steps, float rpm, int32_t position,
+                            ZReferences refs, int32_t maxTravel) {
+  if ((direction != -1 && direction != 1) || steps < 1 || steps > SETUP_JOG_MAX_STEPS ||
+      !(rpm >= 1 && rpm <= SETUP_JOG_MAX_RPM)) return false;
+  const int32_t low = refs.upper ? 0 : -maxTravel;
+  const int32_t high = refs.lower ? refs.lowerAt : maxTravel;
+  const int64_t target = int64_t(position) + int64_t(direction) * steps;
+  return position >= low && position <= high && target >= low && target <= high;
+}
+
 struct FiniteJogTicket {
   uint32_t next = 1;
   bool matches(uint32_t ticket, uint32_t requestLink, uint32_t activeLink) const {

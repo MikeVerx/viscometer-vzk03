@@ -21,6 +21,36 @@ int main() {
   assert(!finiteJogFits(1,0,100,100,250));
   assert(!finiteJogFits(1,10,100,-1,250));
 
+  const ZReferences unset{};
+  assert(setupJogFits(-1,10,37.5f,0,unset,320000));
+  assert(setupJogFits(1,1000,37.5f,0,unset,320000));
+  assert(!setupJogFits(1,1001,37.5f,0,unset,320000));
+  assert(!setupJogFits(1,10,38.0f,0,unset,320000));
+  assert(!setupJogFits(1,10,NAN,0,unset,320000));
+  assert(!setupJogFits(1,10,1,319995,unset,320000));
+
+  const auto downFirst=planSetDown(unset,-1200,320000);
+  assert(downFirst.ok && !downFirst.next.upper && downFirst.next.lower && downFirst.next.lowerAt==-1200);
+  assert(!setupJogFits(1,1,20,-1200,downFirst.next,320000));
+  assert(setupJogFits(-1,10,20,-1200,downFirst.next,320000));
+  assert(!setupJogFits(1,11,20,-1210,downFirst.next,320000));
+  const auto invalidTop=planSetUp(downFirst.next,-1199,320000);
+  assert(!invalidTop.ok && !invalidTop.next.upper && invalidTop.next.lowerAt==-1200);
+  const auto tooLong=planSetUp(downFirst.next,-321201,320000);
+  assert(!tooLong.ok && tooLong.next.lowerAt==-1200);
+  const auto upperAt=planSetUp(downFirst.next,-2200,320000);
+  assert(upperAt.ok && upperAt.next.upper && upperAt.next.lower && upperAt.next.lowerAt==1000);
+  const auto newDown=planSetDown(upperAt.next,900,320000);
+  assert(newDown.ok && newDown.next.upper && newDown.next.lowerAt==900);
+  const auto newUp=planSetUp(newDown.next,100,320000);
+  assert(newUp.ok && newUp.next.upper && newUp.next.lowerAt==800);
+  const auto invalidDown=planSetDown(newDown.next,0,320000);
+  assert(!invalidDown.ok && invalidDown.next.upper && invalidDown.next.lowerAt==900);
+  const auto onlyTop=planSetUp(unset,100,320000);
+  assert(onlyTop.ok && onlyTop.next.upper && !onlyTop.next.lower);
+  assert(!setupJogFits(-1,1,20,0,onlyTop.next,320000));
+  assert(setupJogFits(1,10,20,0,onlyTop.next,320000));
+
   FiniteJogTicket ticket;
   ticket.next=42;
   assert(ticket.matches(42,7,7));
