@@ -27,6 +27,11 @@
 #endif
 #ifndef VZK_HOST_TEST
 #include <esp_system.h>
+#include <esp_ota_ops.h>
+#include "ota_first_boot.h"
+
+// Override the Arduino core's weak hook; do not mark a pending image valid in initArduino().
+extern "C" bool verifyRollbackLater(){return true;}
 #endif
 
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0,U8X8_PIN_NONE);
@@ -46,6 +51,11 @@ std::atomic<bool> bleStopRequested{false};
 std::atomic<uint32_t> bleActiveGeneration{0};
 uint32_t rpcBleGeneration=0,finiteJogGeneration=0;
 FiniteJogTicket finiteJogTicket;
+#ifndef VZK_HOST_TEST
+std::atomic<bool> otaBootMotionLocked{false},otaBootTransportReady{false};
+bool otaBootPending=false,otaBootSetupReady=false;
+uint32_t otaBootStarted=0;
+#endif
 bool otaGo=false,otaCancel=false;unsigned otaPct=0;
 uint32_t stateAt=0,lastDraw=0,lastRaw=0,sampleSeq=0,usedSeq=0;
 float rotorTarget=100,testRPM=10,setupRPM=DEFAULT_SETUP_RPM,workRPM=DEFAULT_WORK_RPM,rotorActual=0,mass=NAN,deltaGrams=NAN,result=NAN;
@@ -330,7 +340,7 @@ String numeric(double v){return isfinite(v)?String(v,6):String("null");}
 String quoted(const String& v){String s="\"";for(unsigned i=0;i<v.length();i++){char c=v[i];if(c=='"'||c=='\\')s+='\\';if((unsigned char)c>=32)s+=c;}s+='"';return s;}
 String jsonBool(bool b){return b?"true":"false";}
 void live(){String s;{
- Guard g;s.reserve(2480);s="{\"firmwareVersion\":"+quoted(VERSION)+",\"hardwareVariant\":"+quoted(OTA_HARDWARE)+",\"otaVerified\":"+jsonBool(otaReleaseSupported())+",\"finiteJogTicket\":"+String(finiteJogTicket.next)+",\"finiteSetupJog\":true,\"setupTop\":"+(homed?String("0"):String("null"))+",\"setupBottom\":"+(setupLowerKnown?String(setupLowerAt):String("null"))+",\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
+ Guard g;s.reserve(2480);s="{\"firmwareVersion\":"+quoted(VERSION)+",\"hardwareVariant\":"+quoted(OTA_HARDWARE)+",\"otaVerified\":false,\"otaLegacy\":"+jsonBool(otaLegacySupported())+",\"finiteJogTicket\":"+String(finiteJogTicket.next)+",\"finiteSetupJog\":true,\"setupTop\":"+(homed?String("0"):String("null"))+",\"setupBottom\":"+(setupLowerKnown?String(setupLowerAt):String("null"))+",\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
  ",\"rotor\":"+numeric(rotorActual)+",\"lift\":"+numeric(moving()?moveRate*60.0/STEPS_PER_REV:0)+",\"mass\":"+numeric(scaleFresh()?displayMass:NAN)+",\"delta_g\":"+numeric(deltaGrams)+",\"viscosity\":"+numeric(result)+",\"raw\":"+String(raw)+",\"scaleFresh\":"+jsonBool(scaleFresh())+
  ",\"homed\":"+jsonBool(homed)+",\"heightValid\":"+jsonBool(heightValid)+",\"bounds\":"+jsonBool(boundsReady())+",\"settingLower\":"+jsonBool(settingLower)+",\"position\":"+String(pos())+",\"height\":"+String(workHeight)+",\"moving\":"+jsonBool(moving())+
  ",\"fluidValid\":"+jsonBool(fluidValid)+",\"qualityWarnings\":"+String(fluidWarnings)+",\"reverse\":"+jsonBool(reverseRotor)+",\"refVisc\":"+numeric(refVisc)+",\"refTemp\":"+numeric(refTemp)+",\"target\":"+numeric(rotorTarget)+",\"testRPM\":"+numeric(testRPM)+",\"setupRPM\":"+numeric(setupRPM)+",\"workRPM\":"+numeric(workRPM)+",\"measurementTemp\":"+numeric(measurementTemp)+",\"count\":"+String(count)+",\"point\":"+String(pointIndex+1)+",\"refRun\":"+jsonBool(refRun)+",\"pointCount\":"+String(pointCount)+",\"refCount\":"+String(refCount)+",\"rawCount\":"+String((unsigned)rawCount)+",\"rawComplete\":"+jsonBool(rawComplete)+",\"sampleN\":"+String(pointStats.n)+",\"settle\":"+String(settleMs/1000)+",\"duration\":"+String(measureMs/1000)+",\"measurementDuration\":"+String(SAMPLE_MEASUREMENT_MS/1000)+",\"calLo\":"+numeric(fluidValid?fluid.lo:NAN)+",\"calHi\":"+numeric(fluidValid?fluid.hi:NAN)+",\"calResidual\":"+numeric(fluidValid?fluid.residual:NAN)+",\"calRef\":"+numeric(fluidValid?fluid.ref:NAN)+",\"calTemp\":"+numeric(fluidValid?fluid.temp:NAN)+",\"scaleFactor\":"+String((double)scaleFactor,10)+",\"scaleOffset\":"+String(scaleOffset)+",\"elapsed\":"+String(millis()-stateAt)+",\"speeds\":[";
@@ -381,7 +391,10 @@ String refStart(){float p[MAX_POINTS];unsigned n;double v,t,st,dur;if(!parseSpee
 String executeCommand(){String a=apiArg("action");double v;uint32_t token;
  if(state==OTA_RUNNING){if(a=="stop")otaCancel=true;return "OTA выполняется";}
  if(a=="stop"){weightCapture=false;abortRun();return "";}
- if(a=="ota"){if(!otaReleaseSupported())return "OTA отключено: требуется проверка подписи и отката";if(state!=IDLE||moving()||rotorActual>0||!boundsReady()||pos()!=0)return "Поднимите головку в Set Up и остановите прибор";
+#ifndef VZK_HOST_TEST
+ if(otaBootMotionLocked.load())return "OTA: самопроверка; движение заблокировано";
+#endif
+ if(a=="ota"){if(!otaLegacySupported())return "OTA отключено";if(state!=IDLE||moving()||rotorActual>0||!boundsReady()||pos()!=0)return "Поднимите головку в Set Up и остановите прибор";
 #ifndef VZK_HOST_TEST
  if(WiFi.status()!=WL_CONNECTED)return "Подключите прибор к Wi-Fi с интернетом";
 #endif
@@ -425,7 +438,11 @@ String executeCommand(){String a=apiArg("action");double v;uint32_t token;
  return "Некорректная команда или значение";
 }
 void command(){String e;{Guard g;e=executeCommand();}apiSend(e.length()?409:200,"text/plain; charset=utf-8",e.length()?e:String("OK"));}
-void wifiCommand(){String s=apiArg("ssid"),p=apiArg("pass");String e;{Guard g;if(state!=IDLE&&state!=WIFI_BANNER)e="Остановите цикл";else if(moving()||s.isEmpty()||s.length()>32||p.length()>63||!storageOK)e="Проверьте настройки";else{prefs.putString("ssid",s);prefs.putString("pass",p);}}if(e.length()){apiSend(409,"text/plain; charset=utf-8",e);return;}apiSend(200,"text/plain; charset=utf-8","Подключение");
+void wifiCommand(){
+#ifndef VZK_HOST_TEST
+ if(otaBootMotionLocked.load()){apiSend(409,"text/plain; charset=utf-8","OTA: идёт самопроверка");return;}
+#endif
+ String s=apiArg("ssid"),p=apiArg("pass");String e;{Guard g;if(state!=IDLE&&state!=WIFI_BANNER)e="Остановите цикл";else if(moving()||s.isEmpty()||s.length()>32||p.length()>63||!storageOK)e="Проверьте настройки";else{prefs.putString("ssid",s);prefs.putString("pass",p);}}if(e.length()){apiSend(409,"text/plain; charset=utf-8",e);return;}apiSend(200,"text/plain; charset=utf-8","Подключение");
  Serial.println("Wi-Fi: explicit station connection requested");
  const auto result=WiFi.begin(s.c_str(),p.c_str());
  Serial.printf("Wi-Fi: station begin returned %d\n",static_cast<int>(result));
@@ -447,6 +464,9 @@ void serialCommands(){while(Serial.available()){char c=Serial.read();if(c=='\r'|
 void networkTask(void*){
 #if !defined(VZK_HOST_TEST) && VZK_ENABLE_BLE
  startBle();
+ otaBootTransportReady.store(BleBridge::started);
+#elif !defined(VZK_HOST_TEST)
+ otaBootTransportReady.store(localWebEnabled);
 #endif
  for(;;){if(localWebEnabled)server.handleClient();
 #ifndef VZK_HOST_TEST
@@ -456,8 +476,21 @@ void networkTask(void*){
  otaServiceLoop();
 #endif
  vTaskDelay(1);}}
+#ifndef VZK_HOST_TEST
+void beginOtaBootCheck(){
+ otaBootStarted=millis();
+ const auto* running=esp_ota_get_running_partition();
+ esp_ota_img_states_t imageState;
+ otaBootPending=running&&esp_ota_get_state_partition(running,&imageState)==ESP_OK&&imageState==ESP_OTA_IMG_PENDING_VERIFY;
+ otaBootMotionLocked.store(otaBootPending);
+ if(otaBootPending)Serial.println("OTA: pending first boot; motion locked");
+}
+#endif
 void setup(){
  Serial.begin(115200);digitalWrite(ROTOR_E,HIGH);digitalWrite(LIFT_E,HIGH);pinMode(ROTOR_E,OUTPUT);pinMode(LIFT_E,OUTPUT);for(int p:{ROTOR_S,ROTOR_D,LIFT_S,LIFT_D}){digitalWrite(p,LOW);pinMode(p,OUTPUT);}pinMode(ENDSTOP,INPUT);for(auto&k:keys)pinMode(k.pin,INPUT_PULLUP);
+#ifndef VZK_HOST_TEST
+ beginOtaBootCheck();
+#endif
  stateMutex=xSemaphoreCreateMutex();if(!stateMutex){Serial.println("Mutex failed");return;}
 #ifndef VZK_HOST_TEST
  finiteJogTicket.next=esp_random();
@@ -506,6 +539,33 @@ void setup(){
   Serial.println("BLE-only boot: Wi-Fi and HTTP deferred");
  }
  notice="Готов. Установите границы Z";enter(WIFI_BANNER);if(!storageOK||!liftTimer){fail("Память или таймер недоступны");}
- if(xTaskCreatePinnedToCore(networkTask,"vzk_web",10240,nullptr,1,nullptr,0)!=pdPASS)fail("Ошибка запуска Web");
+ const bool taskStarted=xTaskCreatePinnedToCore(networkTask,"vzk_web",10240,nullptr,1,nullptr,0)==pdPASS;
+ if(!taskStarted)fail("Ошибка запуска Web");
+#ifndef VZK_HOST_TEST
+ otaBootSetupReady=taskStarted&&storageOK&&liftTimer;
+#endif
 }
-void loop(){if(!stateMutex){delay(100);return;}bool dirty;{Guard g;readScale();buttons();cycle();weightCycle();serialCommands();dirty=draw();}if(dirty)oled.sendBuffer();delay(1);}
+#ifndef VZK_HOST_TEST
+void otaFirstBootCheck(){
+ if(!otaBootPending)return;
+ bool scaleReady=false;
+ if(otaBootSetupReady){Guard g;readScale();scaleReady=scaleFresh()&&rawOK();}
+ const auto decision=otaFirstBootDecision(millis()-otaBootStarted,otaBootSetupReady,otaBootTransportReady.load(),scaleReady);
+ if(decision==OtaFirstBoot::Wait)return;
+ otaBootPending=false;
+ if(decision==OtaFirstBoot::Confirm){
+  if(esp_ota_mark_app_valid_cancel_rollback()==ESP_OK){
+   otaBootMotionLocked.store(false);
+   Serial.println("OTA: first boot confirmed");
+   return;
+  }
+ }
+ const esp_err_t error=esp_ota_mark_app_invalid_rollback_and_reboot();
+ Serial.printf("OTA: rollback failed (%s); motion locked\n",esp_err_to_name(error));
+}
+#endif
+void loop(){
+#ifndef VZK_HOST_TEST
+ if(otaBootMotionLocked.load()){otaFirstBootCheck();delay(1);return;}
+#endif
+ if(!stateMutex){delay(100);return;}bool dirty;{Guard g;readScale();buttons();cycle();weightCycle();serialCommands();dirty=draw();}if(dirty)oled.sendBuffer();delay(1);}

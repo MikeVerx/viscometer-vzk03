@@ -36,7 +36,7 @@ String flash(const String& v,size_t bytes,const String& digest){
 }
 }
 void otaServiceLoop(){using namespace OtaCloud;{Guard g;if(!otaGo||state!=OTA_RUNNING)return;otaGo=false;}
- if(!otaReleaseSupported()){otaResult("OTA отключено: требуется проверка подписи и отката");return;}
+ if(!otaLegacySupported()){otaResult("OTA отключено");return;}
  if(canceled()){otaResult("OTA отменено");return;}if(WiFi.status()!=WL_CONNECTED){otaResult("OTA: подключите домашний Wi-Fi");return;}
  // A valid clock is required for TLS certificate dates. No insecure TLS fallback.
  configTime(0,0,"pool.ntp.org","time.cloudflare.com");uint32_t start=millis();while(time(nullptr)<1700000000&&millis()-start<20000&&!canceled())delay(100);
