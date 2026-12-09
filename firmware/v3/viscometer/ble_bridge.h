@@ -6,6 +6,9 @@
 #include <BLESecurity.h>
 #include <esp_gatt_defs.h>
 #include <esp_attr.h>
+#include <esp32-hal-bt.h>
+#include <esp_bt_main.h>
+#include <esp_heap_caps.h>
 
 namespace BleBridge {
 constexpr char SERVICE[]="4a3e0300-9508-45fa-a65f-1cc89d030001";
@@ -57,7 +60,7 @@ namespace BleBridge {
 constexpr uint32_t STARTUP_MAGIC = 0x565A4B00;
 constexpr uint32_t STARTUP_WINDOW_MS = 10000;
 enum StartupStage : uint8_t {
- Mutex, Controller, Authentication, Capability, KeySize, InitKey, RespKey, PassKey, Encryption, Server, Service, Stop, Rx, Tx, Permissions, ServiceStart, Advertiser, AdvertisingConfig, AdvertisingStart, StartupWindow, StageCount
+ Mutex, Controller, Authentication, Capability, KeySize, InitKey, RespKey, PassKey, Encryption, Server, Service, Stop, Rx, Tx, Permissions, ServiceStart, Advertiser, AdvertisingConfig, AdvertisingStart, StartupWindow, BtControllerStart, BluedroidInit, BluedroidEnable, WifiStartup, StageCount
 };
 constexpr const char* STAGE_NAMES[] = {
  "mutex create",
@@ -79,13 +82,18 @@ constexpr const char* STAGE_NAMES[] = {
  "advertiser get",
  "advertising configure",
  "advertising start",
- "post-advertising startup window"
+ "post-advertising startup window",
+ "btStart before Wi-Fi",
+ "esp_bluedroid_init before Wi-Fi",
+ "esp_bluedroid_enable before Wi-Fi",
+ "Wi-Fi setup after BLE stack init"
 };
 static_assert(sizeof(STAGE_NAMES) / sizeof(STAGE_NAMES[0]) == StageCount);
 // A single RTC word keeps the marker and last entered stage together across resets.
 RTC_NOINIT_ATTR volatile uint32_t startupMarker;
 uint32_t advertisingSince = 0;
 bool started = false;
+bool stackReady = false;
 
 void recordStage(StartupStage stage) {
  startupMarker = STARTUP_MAGIC | stage;
@@ -97,8 +105,6 @@ const char* begin() {
  recordStage(Mutex);
  mutex = xSemaphoreCreateMutex();
  if (!mutex) return "mutex";
- recordStage(Controller);
- if (!BLEDevice::init(apName)) return "controller";
  recordStage(Authentication);
  BLESecurity::setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);
  recordStage(Capability);
@@ -146,7 +152,7 @@ const char* begin() {
 }
 }
 
-void startBle() {
+void prepareBleBeforeWifi() {
  using namespace BleBridge;
  const auto reset = esp_reset_reason();
  const uint32_t previous = startupMarker;
@@ -157,7 +163,47 @@ void startBle() {
                 static_cast<int>(reset), stage, STAGE_NAMES[stage]);
   return;
  }
- Serial.printf("BLE: starting; free heap=%u\n", static_cast<unsigned>(ESP.getFreeHeap()));
+ constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+ Serial.printf("BLE: before Wi-Fi; core=%d internal heap=%u largest block=%u\n",
+               static_cast<int>(xPortGetCoreID()),
+               static_cast<unsigned>(heap_caps_get_free_size(caps)),
+               static_cast<unsigned>(heap_caps_get_largest_free_block(caps)));
+ // These are the same guarded ESP32/Bluedroid calls used by Arduino-ESP32 3.3.10.
+ recordStage(BtControllerStart);
+ if (!btStart()) {
+  startupMarker = 0;
+  Serial.println("BLE: btStart returned false");
+  return;
+ }
+ recordStage(BluedroidInit);
+ auto error = esp_bluedroid_init();
+ if (error == ESP_OK) {
+  recordStage(BluedroidEnable);
+  error = esp_bluedroid_enable();
+ }
+ if (error != ESP_OK) {
+  startupMarker = 0;
+  Serial.printf("BLE: Bluedroid startup returned %s\n", esp_err_to_name(error));
+  return;
+ }
+ recordStage(Controller);
+ if (!BLEDevice::init(apName)) {
+  startupMarker = 0;
+  Serial.println("BLE: BLEDevice::init returned false");
+  return;
+ }
+ stackReady = true;
+ recordStage(WifiStartup);
+}
+
+void startBle() {
+ using namespace BleBridge;
+ if (!stackReady) return;
+ constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+ Serial.printf("BLE: after Wi-Fi; core=%d internal heap=%u largest block=%u\n",
+               static_cast<int>(xPortGetCoreID()),
+               static_cast<unsigned>(heap_caps_get_free_size(caps)),
+               static_cast<unsigned>(heap_caps_get_largest_free_block(caps)));
  if (const char* error = begin()) {
   startupMarker = 0;
   Serial.printf("BLE: startup failed at %s\n", error);

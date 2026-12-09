@@ -398,7 +398,12 @@ void setup(){
  workHeight=prefs.getLong("heightTMC",0);heightValid=workHeight>0&&workHeight<=MAX_TRAVEL;reverseRotor=prefs.getBool("rotReverse",false);
  if(heightValid&&prefs.getBytesLength("fluid32")==sizeof(fluid)&&prefs.getBytes("fluid32",&fluid,sizeof(fluid))==sizeof(fluid)&&(fluid.magic==CAL_MAGIC||fluid.magic==PREVIOUS_CAL_MAGIC||fluid.magic==LEGACY_CAL_MAGIC)&&isfinite(fluid.k)&&fluid.k!=0&&isfinite(fluid.noise)&&fluid.noise>=0&&isfinite(fluid.ref)&&fluid.ref>0&&isfinite(fluid.temp)&&isfinite(fluid.residual)&&fluid.residual>=0&&fluid.lo>=1&&fluid.hi<=ROTOR_MAX&&fluid.hi>=fluid.lo&&fluid.height==workHeight&&fluid.reverse==(uint8_t)reverseRotor&&fluid.pointsCount>=1&&fluid.pointsCount<=MAX_POINTS&&fluid.settle>=2&&fluid.settle<=15&&fluid.duration>=4&&fluid.duration<=15){double k,worst;if(empiricalFit(fluid.points,fluid.pointsCount,fluid.ref,k,worst,fluidWarnings)&&fabs(k-fluid.k)<=1e-6*fabs(k)&&fluid.lo==fluid.points[0].rpm&&fluid.hi==fluid.points[fluid.pointsCount-1].rpm){fluidValid=true;refVisc=fluid.ref;refTemp=fluid.temp;pointCount=refCount=fluid.pointsCount;settleMs=fluid.settle*1000UL;measureMs=fluid.duration*1000UL;for(unsigned i=0;i<pointCount;++i){refPoints[i]=fluid.points[i];speeds[i]=fluid.points[i].rpm;if(fluid.points[i].n<fluid.duration*5U)fluidWarnings|=8;}}}}
  scale.begin(HX_DT,HX_SCK);Wire.begin(OLED_SDA,OLED_SCL);Wire.setClock(400000);oled.begin();oled.enableUTF8Print();
- WiFi.mode(WIFI_AP_STA);apName="VZK03-"+String((uint32_t)ESP.getEfuseMac()&0xffff,HEX);
+ apName="VZK03-"+String((uint32_t)ESP.getEfuseMac()&0xffff,HEX);
+ Serial.printf("VZK03 %s; CAL? / STOP\n",VERSION);
+#if !defined(VZK_HOST_TEST) && VZK_ENABLE_BLE
+ prepareBleBeforeWifi();
+#endif
+ WiFi.mode(WIFI_AP_STA);
 #ifndef VZK_HOST_TEST
  WiFi.setSleep(false);WiFi.setAutoReconnect(true);
  if(storageOK){apPass=prefs.getString("apPass","");if(apPass.length()!=12){char secret[13];snprintf(secret,sizeof(secret),"%08lx%04lx",(unsigned long)esp_random(),(unsigned long)(esp_random()&0xffff));apPass=secret;if(prefs.putString("apPass",apPass)!=12){fail("Ошибка сохранения ключа Wi-Fi");return;}}}
@@ -411,7 +416,6 @@ void setup(){
  server.on("/",HTTP_GET,[]{if(httpAllowed()){server.sendHeader("Cache-Control","no-store");server.send_P(200,"text/html; charset=utf-8",PAGE);}});
  server.on("/api/live",HTTP_GET,[]{if(httpAllowed())live();});server.on("/api/tick",HTTP_GET,[]{if(httpAllowed())liveTick();});server.on("/api/history",HTTP_GET,[]{if(httpAllowed())hist();});server.on("/export.csv",HTTP_GET,[]{if(httpAllowed())csv();});server.on("/reference.csv",HTTP_GET,[]{if(httpAllowed())refCsv();});server.on("/api/report",HTTP_GET,[]{if(httpAllowed())reportMeta();});server.on("/trace.csv",HTTP_GET,[]{if(httpAllowed())traceCsv();});server.on("/api/control",HTTP_POST,[]{if(httpAllowed(true))command();});server.on("/wifi",HTTP_POST,[]{if(httpAllowed(true))wifiCommand();});server.onNotFound([]{server.send(404,"text/plain","Open http://192.168.4.1/ manually");});server.begin();
  notice="Готов. Установите границы Z";enter(WIFI_BANNER);if(!storageOK||!liftTimer){fail("Память или таймер недоступны");}
- Serial.printf("VZK03 %s; CAL? / STOP\n",VERSION);
  if(xTaskCreatePinnedToCore(networkTask,"vzk_web",10240,nullptr,1,nullptr,0)!=pdPASS)fail("Ошибка запуска Web");
 }
 void loop(){if(!stateMutex){delay(100);return;}bool dirty;{Guard g;readScale();buttons();cycle();weightCycle();serialCommands();dirty=draw();}if(dirty)oled.sendBuffer();delay(1);}
