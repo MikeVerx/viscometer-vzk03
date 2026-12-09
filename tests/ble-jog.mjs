@@ -36,7 +36,12 @@ async function simulate(src,event,latency){
   if(s==='!'){pending='';reading='P';return;}
   if(s.startsWith('+')){pending+=s.slice(1);return;}
   if(s==='='){
+   if(pending==='GET /api/tick'){
+    pending='';response='[]';header='R200,2,2';reading=header;
+    commands.push([now,'telemetry']);return;
+   }
    const params=Object.fromEntries(pending.split('?')[1].split('&').map(x=>x.split('=')));
+   pending='';
    const action=params.action;commands.push([now,action]);let ok=true;
    if(action==='jogStart'){starts++;motion=true;deadline=now+700;}
    if(action==='jogKeep'){ok=motion&&now<deadline;if(ok){keeps++;deadline=now+700;}}
@@ -55,8 +60,10 @@ async function simulate(src,event,latency){
   return eval(ble.replace(/const nap=.*?;\n/,'')+req+'\n'+jog+`
     bleDevice={gatt:{connected:true,disconnect(){if(this.connected){this.connected=false;connected=false;onBleDisconnect();}}}};
     bleRX={writeValueWithResponse:write};bleTX={readValue:read};
+    if(event==='telemetry')deviceFetch('/api/tick');
     setTimeout(()=>controls.up.listeners.pointerdown({isPrimary:true,button:0,pointerType:'mouse',pointerId:7,preventDefault(){}}),0);
     if(event==='early')setTimeout(()=>window.listeners.blur(),180);
+    else if(event==='partial')setTimeout(()=>window.listeners.pointerup({pointerId:7}),600);
     else setTimeout(()=>{
       if(event==='disconnect')bleDevice.gatt.disconnect();
       else if(event==='blur')window.listeners.blur();
@@ -86,7 +93,7 @@ for (const event of ['up', 'blur', 'capture']) {
  assert.equal(result.stops, 1, event);
  assert.ok(result.stopped, event);
  assert.equal(result.commands.at(-1)[1], 'jogStop', event);
- assert.ok(result.diagnostics.includes('пуск 1/1/1, продления 5/5/5'), event);
+ assert.ok(result.diagnostics.includes('пуск 1/1/1, продления '+result.keeps+'/'+result.keeps+'/'+result.keeps), event);
  assert.ok(result.diagnostics.includes('Статус после хода: Движение остановлено: удержание потеряно'), event);
 }
 const disconnected = await simulate(script, 'disconnect', 80);
@@ -100,7 +107,20 @@ assert.ok(!disconnected.diagnostics.includes('Статус после хода')
 const early = await simulate(script, 'early', 80);
 assert.equal(early.starts, 0);
 assert.ok(early.diagnostics.includes('пуск 0/0/0, продления 0/0/0'));
-const expired = await simulate(script, 'up', 130);
+const partial = await simulate(script, 'partial', 80);
+assert.equal(partial.starts, 1);
+assert.equal(partial.keeps, 0);
+assert.equal(partial.stops, 1);
+assert.deepEqual(partial.commands.map(([,action])=>action),['jogStart','jogStop']);
+const telemetry = await simulate(script, 'telemetry', 80);
+assert.equal(telemetry.starts, 1);
+assert.ok(telemetry.keeps >= 3);
+assert.ok(telemetry.commands.find(([,action])=>action==='jogStart')[0]>=900);
+const slow = await simulate(script, 'up', 130);
+assert.equal(slow.starts, 1);
+assert.ok(slow.keeps >= 2);
+assert.equal(slow.stops, 1);
+const expired = await simulate(script, 'up', 145);
 assert.equal(expired.starts, 1);
 assert.equal(expired.keeps, 0);
 assert.ok(expired.stopped);

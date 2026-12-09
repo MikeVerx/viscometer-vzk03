@@ -23,10 +23,10 @@
 // Device transport: same API for the built-in HTTP page and the GitHub Pages client.
 const nativeFetch=window.fetch.bind(window), hosted=location.protocol==='https:'||location.protocol==='file:';
 const SERVICE='4a3e0300-9508-45fa-a65f-1cc89d030001',RX='4a3e0300-9508-45fa-a65f-1cc89d030002',TX='4a3e0300-9508-45fa-a65f-1cc89d030003',STOP_UUID='4a3e0300-9508-45fa-a65f-1cc89d030004';
-let bleDevice=null,bleRX=null,bleTX=null,bleStop=null,stopPending=false,bleQueue=Promise.resolve(),bleChunk=240,bleEpoch=0;
+let bleDevice=null,bleRX=null,bleTX=null,bleStop=null,stopPending=false,bleQueue=Promise.resolve(),bleChunk=240,bleEpoch=0,bleJogTail=null;
 const encoder=new TextEncoder(),decoder=new TextDecoder();
 function bleConnected(){return !!(bleDevice?.gatt?.connected&&bleRX&&bleTX);}
-function onBleDisconnect(){bleEpoch++;bleRX=bleTX=bleStop=null;stopPending=false;release('Bluetooth отключён');initial=true;lastCount=-1;shownRef=shownMeasure=0;text('connection','Bluetooth отключён. Нажмите подключение.');text('status','Нет связи. Локальный цикл прибора не прерывается.');}
+function onBleDisconnect(){bleEpoch++;bleRX=bleTX=bleStop=bleJogTail=null;stopPending=false;release('Bluetooth отключён');initial=true;lastCount=-1;shownRef=shownMeasure=0;text('connection','Bluetooth отключён. Нажмите подключение.');text('status','Нет связи. Локальный цикл прибора не прерывается.');}
 async function connectBLE(){if(!navigator.bluetooth){text('connection','Web Bluetooth недоступен. Используйте Chrome/Edge на Android или ПК, либо локальный Wi-Fi.');return;}
  try{if(bleDevice?.gatt.connected)bleDevice.gatt.disconnect();bleDevice=await navigator.bluetooth.requestDevice({filters:[{services:[SERVICE]}]});bleDevice.addEventListener('gattserverdisconnected',onBleDisconnect);const g=await bleDevice.gatt.connect(),svc=await g.getPrimaryService(SERVICE);bleRX=await svc.getCharacteristic(RX);bleTX=await svc.getCharacteristic(TX);bleStop=await svc.getCharacteristic(STOP_UUID);bleChunk=240;bleEpoch++;initial=true;lastCount=-1;text('connection','Подключено: '+bleDevice.name+'. При запросе PIN используйте код BT на OLED.');poll();}catch(e){if(bleDevice?.gatt.connected)bleDevice.gatt.disconnect();text('connection',String(e.message||e));}}
 async function bleWrite(s){await bleRX.writeValueWithResponse(encoder.encode(s));}
@@ -35,13 +35,16 @@ const nap=ms=>new Promise(r=>setTimeout(r,ms));
 function checkSignal(signal,epoch){if(stopPending)throw Error('STOP_PREEMPT');if(signal?.aborted||epoch!==bleEpoch||!bleConnected())throw Error('Bluetooth отключён или запрос отменён');}
 async function blePage(frame,signal,epoch,opt){
  const checkFrame=()=>{checkSignal(signal,epoch);if(opt.jog?.released)throw Error('JOG_RELEASED');};
- checkFrame();await bleWrite('!');
+ // An accepted frame clears the firmware's input buffer at '='.
+ const continuingJog=opt.jog&&!opt.jogStart&&bleJogTail===opt.jog;
+ bleJogTail=null;
+ checkFrame();if(!continuingJog)await bleWrite('!');
  for(let i=0;i<frame.length;i+=19){checkFrame();await bleWrite('+'+frame.slice(i,i+19));}
  checkFrame();
  if(opt.jogStart)opt.jog.started=true;
  await bleWrite('=');
  if(opt.jog)++opt.jog[opt.jogStart?'start':'keep'].sent;
- let h='',until=Date.now()+10000;while(Date.now()<until){checkSignal(signal,epoch);if(!opt.jogAck)await bleWrite('?');h=decoder.decode(await bleRead());if(h[0]==='R')break;await nap(30);}const m=/^R(\d+),(\d+),(\d+)$/.exec(h);if(!m)throw Error('Таймаут ответа BLE');const status=Number(m[1]),total=Number(m[2]),n=Number(m[3]);if(n>4096||total>2000000||n>total)throw Error('Некорректный размер BLE');if(opt.jogAck&&status===200)return {status,total:0,data:new Uint8Array(0)};
+ let h='',until=Date.now()+10000;while(Date.now()<until){checkSignal(signal,epoch);if(!opt.jogAck)await bleWrite('?');h=decoder.decode(await bleRead());if(h[0]==='R')break;await nap(30);}const m=/^R(\d+),(\d+),(\d+)$/.exec(h);if(!m)throw Error('Таймаут ответа BLE');const status=Number(m[1]),total=Number(m[2]),n=Number(m[3]);if(n>4096||total>2000000||n>total)throw Error('Некорректный размер BLE');if(opt.jogAck&&status===200){bleJogTail=opt.jog??null;return {status,total:0,data:new Uint8Array(0)};}
  const data=new Uint8Array(n);
  for(let off=0;off<n;){checkSignal(signal,epoch);const take=Math.min(bleChunk,n-off);await bleWrite('?'+off+','+take);const part=await bleRead();if(part.length!==take){if(bleChunk>20){bleChunk=20;continue;}throw Error('Неполный BLE-пакет');}data.set(part,off);off+=take;}
  return {status,total,data};}
