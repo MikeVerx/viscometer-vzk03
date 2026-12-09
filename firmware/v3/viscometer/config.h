@@ -18,4 +18,4 @@ constexpr bool HOLD_LIFT=true;
 constexpr long DEFAULT_SCALE_OFFSET=1218902L;
 constexpr float DEFAULT_SCALE_FACTOR=28333.0703125f;
 constexpr unsigned MAX_POINTS=16;
-constexpr char VERSION[]="3.3.3-TMC2209-BLE-FIRST";
+constexpr char VERSION[]="3.3.4-TMC2209-BLE-ONLY-BOOT";

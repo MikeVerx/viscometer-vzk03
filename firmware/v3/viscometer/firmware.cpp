@@ -37,6 +37,7 @@ enum State { WIFI_CHECK,WIFI_BANNER,IDLE,MENU,INFO,CAL_EMPTY,CAL_LOAD,CAL_HOME,C
 const char* names[]={"wifi_check","wifi","idle","menu","info","cal_empty","cal_load","cal_home","cal_height","cup","lower","zero","ramp","settle","measure","return","fault","ref_home","rotor_test","test_hold","ota_confirm","ota_running"};
 State state=IDLE;
 String apName,errorText,notice;String apPass="visco1234";
+bool localWebEnabled=true;
 uint8_t wifiMatrix[WifiQR::N][WifiQR::N];bool qrReady=false;
 constexpr uint32_t TARE_WAIT_MS=5000,TARE_SAMPLE_MS=5000;
 uint32_t peakLiftRate=0,lastReturnMs=0;uint32_t returnStarted=0;
@@ -252,7 +253,7 @@ bool draw(){
  if(state!=WIFI_BANNER)line(10,"ВЗК.03 3.3.0");
  switch(state){
  case OTA_CONFIRM:line(26,"OTA обновление");line(40,"OK - начать");line(54,"X - отмена");break;case OTA_RUNNING:line(26,"OTA: "+String(otaPct)+"%");line(40,"Не выключать");line(54,"X - отмена");break;case WIFI_CHECK:line(26,"Проверка Wi-Fi");break;
- case WIFI_BANNER:if(qrReady){oled.drawBox(0,0,64,64);oled.setDrawColor(0);for(int y=0;y<WifiQR::N;++y)for(int x=0;x<WifiQR::N;++x)if(wifiMatrix[y][x])oled.drawBox(3+2*x,3+2*y,2,2);oled.setDrawColor(1);oled.drawUTF8(67,10,"Wi-Fi");oled.drawUTF8(67,22,apPass.substring(0,6).c_str());oled.drawUTF8(67,34,apPass.substring(6).c_str());oled.drawUTF8(67,46,("BT:"+String(pairPin)).c_str());oled.drawUTF8(67,60,"X:выход");}else{line(24,apName);line(37,apPass);line(50,"192.168.4.1");}break;
+ case WIFI_BANNER:if(!localWebEnabled){line(12,"Bluetooth");line(27,apName);line(42,"PIN: "+String(pairPin));line(59,"X:выход");}else if(qrReady){oled.drawBox(0,0,64,64);oled.setDrawColor(0);for(int y=0;y<WifiQR::N;++y)for(int x=0;x<WifiQR::N;++x)if(wifiMatrix[y][x])oled.drawBox(3+2*x,3+2*y,2,2);oled.setDrawColor(1);oled.drawUTF8(67,10,"Wi-Fi");oled.drawUTF8(67,22,apPass.substring(0,6).c_str());oled.drawUTF8(67,34,apPass.substring(6).c_str());oled.drawUTF8(67,46,("BT:"+String(pairPin)).c_str());oled.drawUTF8(67,60,"X:выход");}else{line(24,apName);line(37,apPass);line(50,"192.168.4.1");}break;
  case IDLE:case RAMP:case SETTLE:case MEASURE:line(24,"RPM: "+String(rotorActual>0?rotorActual:rotorTarget,0));line(38,"Вес: "+String(displayMass,2)+" г");line(52,"мПа·с: "+(isfinite(result)?String(result,1):String("---")));if(state==MEASURE||state==SETTLE)line(63,refRun?String(pointIndex+1)+"/"+String(pointCount):String((millis()-stateAt)/1000)+" с");break;
  case MENU:{const char* items[]={"Весы","Высота","Подтв. верх","Версия","QR Wi-Fi"};int first=menuIndex==4?1:0;for(int i=0;i<4;i++){int j=i+first;line(23+13*i,String(menuIndex==j?">":" ")+items[j]);}break;}
  case INFO:line(30,VERSION);break;
@@ -359,7 +360,11 @@ String executeCommand(){String a=apiArg("action");double v;uint32_t token;
  return "Некорректная команда или значение";
 }
 void command(){String e;{Guard g;e=executeCommand();}apiSend(e.length()?409:200,"text/plain; charset=utf-8",e.length()?e:String("OK"));}
-void wifiCommand(){String s=apiArg("ssid"),p=apiArg("pass");String e;{Guard g;if(state!=IDLE&&state!=WIFI_BANNER)e="Остановите цикл";else if(moving()||s.isEmpty()||s.length()>32||p.length()>63||!storageOK)e="Проверьте настройки";else{prefs.putString("ssid",s);prefs.putString("pass",p);}}if(e.length()){apiSend(409,"text/plain; charset=utf-8",e);return;}apiSend(200,"text/plain; charset=utf-8","Подключение");WiFi.begin(s.c_str(),p.c_str());}
+void wifiCommand(){String s=apiArg("ssid"),p=apiArg("pass");String e;{Guard g;if(state!=IDLE&&state!=WIFI_BANNER)e="Остановите цикл";else if(moving()||s.isEmpty()||s.length()>32||p.length()>63||!storageOK)e="Проверьте настройки";else{prefs.putString("ssid",s);prefs.putString("pass",p);}}if(e.length()){apiSend(409,"text/plain; charset=utf-8",e);return;}apiSend(200,"text/plain; charset=utf-8","Подключение");
+ Serial.println("Wi-Fi: explicit station connection requested");
+ const auto result=WiFi.begin(s.c_str(),p.c_str());
+ Serial.printf("Wi-Fi: station begin returned %d\n",static_cast<int>(result));
+}
 bool httpAllowed(bool mutation=false){
 #ifndef VZK_HOST_TEST
  if(!server.authenticate("vzk",apPass.c_str())){server.requestAuthentication(BASIC_AUTH,"VZK03","Use device key from OLED");return false;}
@@ -378,7 +383,7 @@ void networkTask(void*){
 #if !defined(VZK_HOST_TEST) && VZK_ENABLE_BLE
  startBle();
 #endif
- for(;;){server.handleClient();
+ for(;;){if(localWebEnabled)server.handleClient();
 #ifndef VZK_HOST_TEST
 #if VZK_ENABLE_BLE
  bleServiceLoop();
@@ -402,19 +407,35 @@ void setup(){
  Serial.printf("VZK03 %s; CAL? / STOP\n",VERSION);
 #if !defined(VZK_HOST_TEST) && VZK_ENABLE_BLE
  prepareBleBeforeWifi();
+ // Keep fallback Wi-Fi off if the controller started but BLE setup failed.
+ localWebEnabled=!BleBridge::stackReady&&!btStarted();
 #endif
- WiFi.mode(WIFI_AP_STA);
 #ifndef VZK_HOST_TEST
- WiFi.setSleep(false);WiFi.setAutoReconnect(true);
  if(storageOK){apPass=prefs.getString("apPass","");if(apPass.length()!=12){char secret[13];snprintf(secret,sizeof(secret),"%08lx%04lx",(unsigned long)esp_random(),(unsigned long)(esp_random()&0xffff));apPass=secret;if(prefs.putString("apPass",apPass)!=12){fail("Ошибка сохранения ключа Wi-Fi");return;}}}
 #endif
- WiFi.softAP(apName.c_str(),apPass.c_str());pairPin=100000+(uint32_t)(strtoul(apPass.substring(0,6).c_str(),nullptr,16)%900000);String payload=String("WIFI:T:WPA;S:")+apName+";P:"+apPass+";;";qrReady=WifiQR::encode(payload.c_str(),payload.length(),wifiMatrix);String ssid=storageOK?prefs.getString("ssid",""):String("");if(ssid.length())WiFi.begin(ssid.c_str(),prefs.getString("pass","").c_str());
- const char* hdrs[]={"X-VZK-Command"};
+ pairPin=100000+(uint32_t)(strtoul(apPass.substring(0,6).c_str(),nullptr,16)%900000);
+ if(localWebEnabled){
+  Serial.println("Wi-Fi fallback: AP+STA mode");
+  WiFi.mode(WIFI_AP_STA);
+#ifndef VZK_HOST_TEST
+  WiFi.setSleep(false);WiFi.setAutoReconnect(true);
+#endif
+  Serial.println("Wi-Fi fallback: softAP");
+  WiFi.softAP(apName.c_str(),apPass.c_str());
+  String payload=String("WIFI:T:WPA;S:")+apName+";P:"+apPass+";;";
+  qrReady=WifiQR::encode(payload.c_str(),payload.length(),wifiMatrix);
+  String ssid=storageOK?prefs.getString("ssid",""):String("");
+  if(ssid.length())WiFi.begin(ssid.c_str(),prefs.getString("pass","").c_str());
+  Serial.println("Wi-Fi fallback: HTTP server");
+  const char* hdrs[]={"X-VZK-Command"};
 #ifndef VZK_HOST_TEST
  server.collectHeaders(hdrs,1);
 #endif
  server.on("/",HTTP_GET,[]{if(httpAllowed()){server.sendHeader("Cache-Control","no-store");server.send_P(200,"text/html; charset=utf-8",PAGE);}});
  server.on("/api/live",HTTP_GET,[]{if(httpAllowed())live();});server.on("/api/tick",HTTP_GET,[]{if(httpAllowed())liveTick();});server.on("/api/history",HTTP_GET,[]{if(httpAllowed())hist();});server.on("/export.csv",HTTP_GET,[]{if(httpAllowed())csv();});server.on("/reference.csv",HTTP_GET,[]{if(httpAllowed())refCsv();});server.on("/api/report",HTTP_GET,[]{if(httpAllowed())reportMeta();});server.on("/trace.csv",HTTP_GET,[]{if(httpAllowed())traceCsv();});server.on("/api/control",HTTP_POST,[]{if(httpAllowed(true))command();});server.on("/wifi",HTTP_POST,[]{if(httpAllowed(true))wifiCommand();});server.onNotFound([]{server.send(404,"text/plain","Open http://192.168.4.1/ manually");});server.begin();
+ }else{
+  Serial.println("BLE-only boot: Wi-Fi and HTTP deferred");
+ }
  notice="Готов. Установите границы Z";enter(WIFI_BANNER);if(!storageOK||!liftTimer){fail("Память или таймер недоступны");}
  if(xTaskCreatePinnedToCore(networkTask,"vzk_web",10240,nullptr,1,nullptr,0)!=pdPASS)fail("Ошибка запуска Web");
 }

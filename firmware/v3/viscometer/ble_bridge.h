@@ -60,7 +60,7 @@ namespace BleBridge {
 constexpr uint32_t STARTUP_MAGIC = 0x565A4B00;
 constexpr uint32_t STARTUP_WINDOW_MS = 10000;
 enum StartupStage : uint8_t {
- Mutex, Controller, Authentication, Capability, KeySize, InitKey, RespKey, PassKey, Encryption, Server, Service, Stop, Rx, Tx, Permissions, ServiceStart, Advertiser, AdvertisingConfig, AdvertisingStart, StartupWindow, BtControllerStart, BluedroidInit, BluedroidEnable, WifiStartup, StageCount
+ Mutex, Controller, Authentication, Capability, KeySize, InitKey, RespKey, PassKey, Encryption, Server, Service, Stop, Rx, Tx, Permissions, ServiceStart, Advertiser, AdvertisingConfig, AdvertisingStart, StartupWindow, BtControllerStart, BluedroidInit, BluedroidEnable, WifiStartup, BleOnlyBoot, StageCount
 };
 constexpr const char* STAGE_NAMES[] = {
  "mutex create",
@@ -86,7 +86,8 @@ constexpr const char* STAGE_NAMES[] = {
  "btStart before Wi-Fi",
  "esp_bluedroid_init before Wi-Fi",
  "esp_bluedroid_enable before Wi-Fi",
- "Wi-Fi setup after BLE stack init"
+ "Wi-Fi setup after BLE stack init",
+ "BLE-only boot before GATT setup"
 };
 static_assert(sizeof(STAGE_NAMES) / sizeof(STAGE_NAMES[0]) == StageCount);
 // A single RTC word keeps the marker and last entered stage together across resets.
@@ -193,14 +194,14 @@ void prepareBleBeforeWifi() {
   return;
  }
  stackReady = true;
- recordStage(WifiStartup);
+ recordStage(BleOnlyBoot);
 }
 
 void startBle() {
  using namespace BleBridge;
  if (!stackReady) return;
  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
- Serial.printf("BLE: after Wi-Fi; core=%d internal heap=%u largest block=%u\n",
+ Serial.printf("BLE: before GATT; core=%d internal heap=%u largest block=%u\n",
                static_cast<int>(xPortGetCoreID()),
                static_cast<unsigned>(heap_caps_get_free_size(caps)),
                static_cast<unsigned>(heap_caps_get_largest_free_block(caps)));
