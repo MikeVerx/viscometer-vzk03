@@ -28,6 +28,9 @@ constexpr bool otaLegacySupported(){return false;}
 #else
 #define VZK_OTA_RELEASE_KEY 0
 #endif
+#if VZK_OTA_RELEASE_KEY && (!defined(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE) || !CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE)
+#error "A release public key requires a bootloader build with app rollback enabled"
+#endif
 constexpr bool otaBleSupported(){
 #if defined(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE) && CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
  return VZK_OTA_RELEASE_KEY==1;
