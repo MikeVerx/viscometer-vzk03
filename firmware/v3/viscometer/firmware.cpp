@@ -80,16 +80,23 @@ RawSample* refSamples=nullptr;size_t rawCapacity=0,rawCount=0;bool rawComplete=f
 struct RunMeta {uint32_t id=0;int32_t height=0,offset=0;float factor=0,ref=0,temp=0,refTemp=0,rpm=0;double zero=NAN,zeroSD=NAN,k=NAN,residual=NAN;float lo=0,hi=0;uint16_t settle=0,duration=0;bool reverse=false,accepted=false,finished=false;};
 RunMeta refMeta,measureMeta;uint32_t runId=0;String refReason,measureReason;
 constexpr unsigned MAX_SERIES=10;
+constexpr unsigned ZERO_WINDOWS=TARE_SAMPLE_MS/1000;
+struct ZeroWindow { double mean=NAN; unsigned count=0; };
 struct SeriesPoint {
  double before=NAN,after=NAN,raw=NAN,span=NAN,turnMean=NAN,estimate=NAN;
  unsigned turns=0,beforeN=0,afterN=0,rawN=0;
  bool beforeComplete=false,afterComplete=false,stepCounted=false;
+ ZeroWindow zero[2][2][ZERO_WINDOWS]; // before/after × attempt × second
+ unsigned attempts[2]={};
+ String reason;
+
 };
 SeriesPoint series[MAX_SERIES];
 unsigned seriesSize=0,seriesDone=0,zeroRetry=0;
 bool seriesActive=false,afterStop=false;
 RevolutionDiagnostics::Accumulator rotation(STEPS_PER_REV,1);
 void finishSeries(const String& reason);
+void recordInterruptedSeries(const String& reason);
 FluidCal measureCal={};
 struct BlockSample {float delta;uint16_t n;uint8_t point,second;};
 BlockSample refBlocks[MAX_POINTS*15],measureBlocks[15];unsigned refBlockCount=0,measureBlockCount=0;
@@ -172,7 +179,7 @@ bool rotor(float rpm){
 void enter(State s){state=s;stateAt=millis();}
 void halt(const String& reason,bool fault){
  if(refRun&&!refMeta.finished){refMeta.finished=true;refReason=reason+(fluidValid?String("; прежняя калибровка сохранена"):String("; активной калибровки нет"));}else if(!refRun&&measureMeta.id&&!measureMeta.finished&&(state==LOWER||state==ZERO||state==RAMP||state==SETTLE||state==MEASURE)){measureMeta.finished=true;measureReason=reason;}
- if(seriesActive)finishSeries(reason);
+ if(seriesActive){recordInterruptedSeries(reason);finishSeries(reason);}
  bool interruptedAuto=owner==AUTO_MOVE&&moving();rotorStop();stopLift();if(interruptedAuto)forgetZReferences();refRun=false;errorText=fault?reason:String("");notice=reason;enter(fault?FAULT:IDLE);}
 void fail(const String& msg){halt(msg,true);}
 void abortRun(){finiteJogTicket.invalidate();halt("Остановлено",false);}
@@ -288,7 +295,30 @@ void flushSecond(){
  else {if(measureBlockCount<15)measureBlocks[measureBlockCount++]=b;double v=d/(measureMeta.k*rotorTarget);if(isfinite(v)){low=isfinite(low)?min(low,(float)v):(float)v;high=isfinite(high)?max(high,(float)v):(float)v;}}
  secondStats.clear();
 }
-void flushTare(){if(tareBlock.n<5)tareMissing=true;if(tareBlock.n)tareBlocks.push(tareBlock.mean);tareBlock.clear();}
+void flushTare(){
+ if(tareBlock.n<5)tareMissing=true;
+ if(seriesActive&&tareSlot<ZERO_WINDOWS){
+   auto& item=series[seriesDone];
+   const unsigned phase=afterStop?1:0;
+   item.zero[phase][zeroRetry][tareSlot]={tareBlock.n?tareBlock.mean:NAN,tareBlock.n};
+   item.attempts[phase]=zeroRetry+1;
+ }
+ if(tareBlock.n)tareBlocks.push(tareBlock.mean);
+ tareBlock.clear();
+}
+void recordInterruptedSeries(const String& reason){
+ auto& item=series[seriesDone];
+ if(state==ZERO){
+   flushTare();
+   const double mean=tareStats.n?tareStats.mean:NAN;
+   if(afterStop){item.after=mean;item.afterN=tareStats.n;}
+   else{item.before=mean;item.beforeN=tareStats.n;}
+ }else if(state==MEASURE&&pointStats.n){
+   const auto d=rotation.summary();
+   item.raw=pointStats.mean;item.rawN=pointStats.n;item.span=d.span;item.turnMean=d.mean;item.turns=d.turns;
+ }
+ item.estimate=NAN;item.reason=reason;++seriesDone;
+}
 
 void finishSeries(const String& reason){
  unsigned valid=0;
@@ -320,6 +350,7 @@ void completePoint(){
         if(isfinite(estimated)&&estimated>=0)item.estimate=estimated;
       }
     }
+    if(!isfinite(item.estimate))item.reason="Неполный, слабый или знакопеременный отклик";
     rotorStop();afterStop=true;zeroRetry=0;beginZero();return;
   }
   if(!refRun&&!pointStats.n){measureMeta.finished=true;measureReason=notice="Нет отсчётов HX711 за 10 с; расчёт невозможен";returnTop();return;}
@@ -374,7 +405,7 @@ void cycle(){
      else{item.before=value;item.beforeN=tareStats.n;item.beforeComplete=complete;}
      if(!complete&&zeroRetry++==0){beginZero();return;}
      if(afterStop||!complete){
-       if(!complete)item.estimate=NAN;
+       if(!complete){item.estimate=NAN;item.reason=afterStop?"Неполный ноль после остановки":"Неполный ноль перед запуском";}
        nextSeriesCycle();return;
      }
    }
@@ -448,7 +479,7 @@ String numeric(double v){return isfinite(v)?String(v,6):String("null");}
 String quoted(const String& v){String s="\"";for(unsigned i=0;i<v.length();i++){char c=v[i];if(c=='"'||c=='\\')s+='\\';if((unsigned char)c>=32)s+=c;}s+='"';return s;}
 String jsonBool(bool b){return b?"true":"false";}
 void live(){String s;{
- Guard g;s.reserve(2480);s="{\"firmwareVersion\":"+quoted(VERSION)+",\"otaBle\":"+jsonBool(otaBleSupported())+",\"hardwareVariant\":"+quoted(OTA_HARDWARE)+",\"otaVerified\":false,\"otaLegacy\":"+jsonBool(otaLegacySupported())+",\"finiteJogTicket\":"+String(finiteJogTicket.next)+",\"finiteSetupJog\":true,\"setupTop\":"+(homed?String("0"):String("null"))+",\"setupBottom\":"+(setupLowerKnown?String(setupLowerAt):String("null"))+",\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
+ Guard g;s.reserve(2480);s="{\"firmwareVersion\":"+quoted(VERSION)+",\"seriesMax\":"+String(MAX_SERIES)+",\"otaBle\":"+jsonBool(otaBleSupported())+",\"hardwareVariant\":"+quoted(OTA_HARDWARE)+",\"otaVerified\":false,\"otaLegacy\":"+jsonBool(otaLegacySupported())+",\"finiteJogTicket\":"+String(finiteJogTicket.next)+",\"finiteSetupJog\":true,\"setupTop\":"+(homed?String("0"):String("null"))+",\"setupBottom\":"+(setupLowerKnown?String(setupLowerAt):String("null"))+",\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
  ",\"rotor\":"+numeric(rotorActual)+",\"lift\":"+numeric(moving()?moveRate*60.0/STEPS_PER_REV:0)+",\"mass\":"+numeric(scaleFresh()?displayMass:NAN)+",\"delta_g\":"+numeric(deltaGrams)+",\"viscosity\":"+numeric(result)+",\"raw\":"+String(raw)+",\"scaleFresh\":"+jsonBool(scaleFresh())+
  ",\"homed\":"+jsonBool(homed)+",\"heightValid\":"+jsonBool(heightValid)+",\"bounds\":"+jsonBool(boundsReady())+",\"settingLower\":"+jsonBool(settingLower)+",\"position\":"+String(pos())+",\"height\":"+String(workHeight)+",\"moving\":"+jsonBool(moving())+
  ",\"fluidValid\":"+jsonBool(fluidValid)+",\"qualityWarnings\":"+String(fluidWarnings)+",\"reverse\":"+jsonBool(reverseRotor)+",\"refVisc\":"+numeric(refVisc)+",\"refTemp\":"+numeric(refTemp)+",\"target\":"+numeric(rotorTarget)+",\"testRPM\":"+numeric(testRPM)+",\"setupRPM\":"+numeric(setupRPM)+",\"workRPM\":"+numeric(workRPM)+",\"measurementTemp\":"+numeric(measurementTemp)+",\"count\":"+String(count)+",\"point\":"+String(pointIndex+1)+",\"refRun\":"+jsonBool(refRun)+",\"pointCount\":"+String(pointCount)+",\"refCount\":"+String(refCount)+",\"rawCount\":"+String((unsigned)rawCount)+",\"rawComplete\":"+jsonBool(rawComplete)+",\"sampleN\":"+String(pointStats.n)+",\"settle\":"+String(settleMs/1000)+",\"duration\":"+String(measureMs/1000)+",\"measurementDuration\":"+String(SAMPLE_MEASUREMENT_MS/1000)+",\"calLo\":"+numeric(fluidValid?fluid.lo:NAN)+",\"calHi\":"+numeric(fluidValid?fluid.hi:NAN)+",\"calResidual\":"+numeric(fluidValid?fluid.residual:NAN)+",\"calRef\":"+numeric(fluidValid?fluid.ref:NAN)+",\"calTemp\":"+numeric(fluidValid?fluid.temp:NAN)+",\"scaleFactor\":"+String((double)scaleFactor,10)+",\"scaleOffset\":"+String(scaleOffset)+",\"elapsed\":"+String(millis()-stateAt)+",\"speeds\":[";
@@ -481,7 +512,24 @@ String seriesReport(){
     +",\"span\":"+numeric(p.span)+",\"turnMean\":"+numeric(p.turnMean)
     +",\"turns\":"+String(p.turns)+",\"stepCounted\":"+jsonBool(p.stepCounted)+",\"estimate\":"+numeric(p.estimate)
     +",\"beforeN\":"+String(p.beforeN)+",\"afterN\":"+String(p.afterN)+",\"rawN\":"+String(p.rawN)
-    +",\"beforeComplete\":"+jsonBool(p.beforeComplete)+",\"afterComplete\":"+jsonBool(p.afterComplete)+"}";
+    +",\"beforeComplete\":"+jsonBool(p.beforeComplete)+",\"afterComplete\":"+jsonBool(p.afterComplete)
+    +",\"reason\":"+quoted(p.reason)+",\"windows\":[";
+   for(unsigned phase=0;phase<2;++phase){
+     if(phase)json+=',';
+     json+='[';
+     for(unsigned attempt=0;attempt<p.attempts[phase];++attempt){
+       if(attempt)json+=',';
+       json+='[';
+       for(unsigned second=0;second<ZERO_WINDOWS;++second){
+         if(second)json+=',';
+         const auto& w=p.zero[phase][attempt][second];
+         json+="["+numeric(w.mean)+","+String(w.count)+"]";
+       }
+       json+=']';
+     }
+     json+=']';
+   }
+   json+="]}";
  }
  return json+"]}";
 }
