@@ -16,3 +16,21 @@ struct StepClock {
     return 0;
   }
 };
+
+constexpr float FINITE_JOG_MAX_RPM = 120.0f;
+
+inline bool finiteJogFits(int direction, int32_t steps, float rpm, int32_t position, int32_t height) {
+  if ((direction != -1 && direction != 1) || steps <= 0 ||
+      !(rpm >= 1 && rpm <= FINITE_JOG_MAX_RPM) || position < 0 || position > height) return false;
+  return steps <= (direction < 0 ? position : height - position);
+}
+
+struct FiniteJogTicket {
+  uint32_t next = 1;
+  bool matches(uint32_t ticket, uint32_t requestLink, uint32_t activeLink) const {
+    return ticket == next && requestLink != 0 && requestLink == activeLink;
+  }
+  void invalidate() {
+    if (++next == 0) next = 1;
+  }
+};

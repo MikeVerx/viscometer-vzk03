@@ -42,7 +42,11 @@ uint8_t wifiMatrix[WifiQR::N][WifiQR::N];bool qrReady=false;
 constexpr uint32_t TARE_WAIT_MS=5000,TARE_SAMPLE_MS=5000;
 uint32_t peakLiftRate=0,lastReturnMs=0;uint32_t returnStarted=0;
 unsigned netErrors=0;uint32_t pairPin=123456;
-std::atomic<bool> bleStopRequested{false};bool otaGo=false,otaCancel=false;unsigned otaPct=0;
+std::atomic<bool> bleStopRequested{false};
+std::atomic<uint32_t> bleActiveGeneration{0};
+uint32_t rpcBleGeneration=0,finiteJogGeneration=0;
+FiniteJogTicket finiteJogTicket;
+bool otaGo=false,otaCancel=false;unsigned otaPct=0;
 uint32_t stateAt=0,lastDraw=0,lastRaw=0,sampleSeq=0,usedSeq=0;
 float rotorTarget=100,testRPM=10,setupRPM=DEFAULT_SETUP_RPM,workRPM=DEFAULT_WORK_RPM,rotorActual=0,mass=NAN,deltaGrams=NAN,result=NAN;
 long raw=0,emptyRaw=0,workHeight=0;bool homed=false,heightValid=false,settingLower=false,reverseRotor=false,storageOK=false;
@@ -76,7 +80,7 @@ portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;hw_timer_t* liftTimer=nullptr;
 StepClock clockZ;volatile int liftDir=0;volatile int32_t position=0;
 volatile uint32_t rotorLease=0;volatile bool rotorWatchdogFault=false;
 uint32_t lastRamp=0,moveRate=0,targetRate=0;bool rotorAttached=false;
-enum Owner{NONE,WEB_JOG,KEY_JOG,AUTO_MOVE};Owner owner=NONE;uint32_t jogToken=0;
+enum Owner{NONE,WEB_JOG,KEY_JOG,AUTO_MOVE,FINITE_JOG};Owner owner=NONE;uint32_t jogToken=0;
 void IRAM_ATTR liftTick(){
   portENTER_CRITICAL_ISR(&mux);
   int edge=clockZ.tick(TICK_HZ);
@@ -106,7 +110,7 @@ void advanceLift(){
   if(owner==NONE)return;
   bool expired;long left;portENTER_CRITICAL(&mux);expired=clockZ.expired;left=clockZ.remaining;portEXIT_CRITICAL(&mux);
   if(expired||left<=0)return;
-  if(owner==AUTO_MOVE)renewLift(300);
+  if(owner==AUTO_MOVE||owner==FINITE_JOG)renewLift(300);
   uint32_t now=millis(),dt=now-lastRamp;if(dt<10)return;lastRamp=now;dt=min(dt,(uint32_t)50);
   uint32_t goal=min(targetRate,max((uint32_t)150,(uint32_t)sqrt(2.0*LIFT_ACCEL*left)));
   uint32_t change=max((uint32_t)1,(uint32_t)(LIFT_ACCEL*dt/1000));if(moveRate<goal)moveRate=min(goal,moveRate+change);else if(moveRate>goal)moveRate=moveRate-goal>change?moveRate-change:goal;
@@ -144,7 +148,7 @@ void halt(const String& reason,bool fault){
  if(refRun&&!refMeta.finished){refMeta.finished=true;refReason=reason+(fluidValid?String("; прежняя калибровка сохранена"):String("; активной калибровки нет"));}else if(!refRun&&measureMeta.id&&!measureMeta.finished&&(state==LOWER||state==ZERO||state==RAMP||state==SETTLE||state==MEASURE)){measureMeta.finished=true;measureReason=reason;}
  bool interruptedAuto=owner==AUTO_MOVE&&moving();rotorStop();stopLift();if(interruptedAuto)homed=false;refRun=false;errorText=fault?reason:String("");notice=reason;enter(fault?FAULT:IDLE);}
 void fail(const String& msg){halt(msg,true);}
-void abortRun(){halt("Остановлено",false);}
+void abortRun(){finiteJogTicket.invalidate();halt("Остановлено",false);}
 void invalidateFluid(){fluidValid=false;fluidWarnings=0;result=NAN;if(storageOK)prefs.remove("fluid32");}
 bool scaleFresh(){return sampleSeq>0&&millis()-lastRaw<=500;}
 bool rawOK(){return raw>-8388600L&&raw<8388600L;}
@@ -218,8 +222,13 @@ void completePoint(){
 void cycle(){
   if(bleStopRequested.exchange(false)){if(state==OTA_RUNNING)otaCancel=true;else abortRun();return;}
   if(state==OTA_CONFIRM){if(millis()-stateAt>60000){notice="Подтверждение OTA истекло";enter(IDLE);}return;}if(state==OTA_RUNNING)return;
-  uint32_t elapsed=millis()-stateAt;bool expired,rotorFault;portENTER_CRITICAL(&mux);expired=clockZ.expired;rotorFault=rotorWatchdogFault;if(rotorActual>0&&!rotorFault)rotorLease=ticksFor(500);portEXIT_CRITICAL(&mux);
+  uint32_t elapsed=millis()-stateAt;bool expired,rotorFault;long remaining;portENTER_CRITICAL(&mux);expired=clockZ.expired;remaining=clockZ.remaining;rotorFault=rotorWatchdogFault;if(rotorActual>0&&!rotorFault)rotorLease=ticksFor(500);portEXIT_CRITICAL(&mux);
   if(rotorFault){fail("Контроллер: задержка ротора");return;}
+  if(owner==FINITE_JOG){
+    if(finiteJogGeneration!=bleActiveGeneration.load()){stopLift();notice="Ход по шагам остановлен: Bluetooth отключён";return;}
+    if(expired){stopLift();notice="Ход по шагам остановлен: таймер";return;}
+    if(remaining<=0){stopLift();notice="Ход по шагам завершён";return;}
+  }
   if(owner!=NONE&&expired){bool automatic=owner==AUTO_MOVE;stopLift();if(automatic){homed=false;fail("Задержка подъёмника");return;}notice="Движение остановлено: удержание потеряно";}
   if(owner!=NONE&&!moving())stopLift();advanceLift();
   if(state==LOWER&&!moving()){if(pos()!=workHeight){homed=false;fail("Низ не достигнут");return;}beginZero();return;}
@@ -290,7 +299,7 @@ String numeric(double v){return isfinite(v)?String(v,6):String("null");}
 String quoted(const String& v){String s="\"";for(unsigned i=0;i<v.length();i++){char c=v[i];if(c=='"'||c=='\\')s+='\\';if((unsigned char)c>=32)s+=c;}s+='"';return s;}
 String jsonBool(bool b){return b?"true":"false";}
 void live(){String s;{
- Guard g;s.reserve(2300);s="{\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
+ Guard g;s.reserve(2350);s="{\"finiteJogTicket\":"+String(finiteJogTicket.next)+",\"state\":"+quoted(names[state])+",\"notice\":"+quoted(notice)+",\"error\":"+quoted(state==FAULT?errorText:String(""))+
  ",\"rotor\":"+numeric(rotorActual)+",\"lift\":"+numeric(moving()?moveRate*60.0/STEPS_PER_REV:0)+",\"mass\":"+numeric(scaleFresh()?displayMass:NAN)+",\"delta_g\":"+numeric(deltaGrams)+",\"viscosity\":"+numeric(result)+",\"raw\":"+String(raw)+",\"scaleFresh\":"+jsonBool(scaleFresh())+
  ",\"homed\":"+jsonBool(homed)+",\"heightValid\":"+jsonBool(heightValid)+",\"bounds\":"+jsonBool(boundsReady())+",\"settingLower\":"+jsonBool(settingLower)+",\"position\":"+String(pos())+",\"height\":"+String(workHeight)+",\"moving\":"+jsonBool(moving())+
  ",\"fluidValid\":"+jsonBool(fluidValid)+",\"qualityWarnings\":"+String(fluidWarnings)+",\"reverse\":"+jsonBool(reverseRotor)+",\"refVisc\":"+numeric(refVisc)+",\"refTemp\":"+numeric(refTemp)+",\"target\":"+numeric(rotorTarget)+",\"testRPM\":"+numeric(testRPM)+",\"setupRPM\":"+numeric(setupRPM)+",\"workRPM\":"+numeric(workRPM)+",\"measurementTemp\":"+numeric(measurementTemp)+",\"count\":"+String(count)+",\"point\":"+String(pointIndex+1)+",\"refRun\":"+jsonBool(refRun)+",\"pointCount\":"+String(pointCount)+",\"refCount\":"+String(refCount)+",\"rawCount\":"+String((unsigned)rawCount)+",\"rawComplete\":"+jsonBool(rawComplete)+",\"sampleN\":"+String(pointStats.n)+",\"settle\":"+String(settleMs/1000)+",\"duration\":"+String(measureMs/1000)+",\"measurementDuration\":"+String(SAMPLE_MEASUREMENT_MS/1000)+",\"calLo\":"+numeric(fluidValid?fluid.lo:NAN)+",\"calHi\":"+numeric(fluidValid?fluid.hi:NAN)+",\"calResidual\":"+numeric(fluidValid?fluid.residual:NAN)+",\"calRef\":"+numeric(fluidValid?fluid.ref:NAN)+",\"calTemp\":"+numeric(fluidValid?fluid.temp:NAN)+",\"scaleFactor\":"+String((double)scaleFactor,10)+",\"scaleOffset\":"+String(scaleOffset)+",\"elapsed\":"+String(millis()-stateAt)+",\"speeds\":[";
@@ -342,6 +351,23 @@ String executeCommand(){String a=apiArg("action");double v;uint32_t token;
  if(WiFi.status()!=WL_CONNECTED)return "Подключите прибор к Wi-Fi с интернетом";
 #endif
  enter(OTA_CONFIRM);notice="Подтвердите обновление физической кнопкой OK на приборе";return "";}
+ if(a=="finiteJog"){
+  if(!rpcActive||!tokenArg(token)||!finiteJogTicket.matches(token,rpcBleGeneration,bleActiveGeneration.load()))
+    return "Ход по шагам: обновите состояние прибора";
+  if(state!=IDLE||owner!=NONE||moving()||rotorActual>0)return "Прибор занят";
+  if(!boundsReady())return "Сначала подтвердите границы Set Up и Set Down";
+  const String direction=apiArg("value");
+  const int dir=direction=="up"?-1:direction=="down"?1:0;
+  double steps,rpm;
+  if(!dir||!argNum("steps",steps,1,MAX_TRAVEL)||floor(steps)!=steps||
+     !argNum("rpm",rpm,1,FINITE_JOG_MAX_RPM))return "Проверьте направление, число шагов и скорость 1–120 об/мин";
+  if(!finiteJogFits(dir,(long)steps,(float)rpm,pos(),workHeight))return "Команда выходит за заданную границу";
+  finiteJogGeneration=rpcBleGeneration;
+  if(!liftMove(dir,(long)steps,(float)rpm,FINITE_JOG))return "Ход по шагам недоступен";
+  finiteJogTicket.invalidate();
+  notice="Ход по шагам начат";
+  return "";
+ }
  if(a=="jogStop"){if(tokenArg(token)&&owner==WEB_JOG&&jogToken==token)stopLift();return "";}
  if(a=="jogKeep"){if(!tokenArg(token)||owner!=WEB_JOG||jogToken!=token||!moving())return "Движение завершено";renewLift(JOG_LEASE_MS);return "";}
  if(a=="jogStart"){if(!tokenArg(token)||(apiArg("value")!="up"&&apiArg("value")!="down"))return "Неверная команда";if(owner!=NONE||moving())return "Уже движется";return jog(apiArg("value")=="up"?-1:1,WEB_JOG,token)?String(""):String("Граница хода или прибор занят");}
@@ -394,6 +420,10 @@ void networkTask(void*){
 void setup(){
  Serial.begin(115200);digitalWrite(ROTOR_E,HIGH);digitalWrite(LIFT_E,HIGH);pinMode(ROTOR_E,OUTPUT);pinMode(LIFT_E,OUTPUT);for(int p:{ROTOR_S,ROTOR_D,LIFT_S,LIFT_D}){digitalWrite(p,LOW);pinMode(p,OUTPUT);}pinMode(ENDSTOP,INPUT);for(auto&k:keys)pinMode(k.pin,INPUT_PULLUP);
  stateMutex=xSemaphoreCreateMutex();if(!stateMutex){Serial.println("Mutex failed");return;}
+#ifndef VZK_HOST_TEST
+ finiteJogTicket.next=esp_random();
+ if(!finiteJogTicket.next)finiteJogTicket.next=1;
+#endif
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
  liftTimer=timerBegin(1000000);if(liftTimer){timerAttachInterrupt(liftTimer,&liftTick);timerAlarm(liftTimer,1000000/TICK_HZ,true,0);}
 #else

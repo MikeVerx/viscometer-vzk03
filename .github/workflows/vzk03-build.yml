@@ -112,6 +112,8 @@ jobs:
             g++ -std=c++17 -O2 -DVZK_HOST_TEST -Ifirmware/v3/tests/stubs firmware/v3/tests/firmware_test.cpp -o "$RUNNER_TEMP/firmware_test"
             "$RUNNER_TEMP/firmware_test" | tee ci-output/firmware-test.log
           fi
+          g++ -std=c++17 -Wall -Wextra -Werror firmware/v3/finite_jog_test.cpp -o "$RUNNER_TEMP/finite_jog_test"
+          "$RUNNER_TEMP/finite_jog_test" | tee ci-output/finite-jog-test.log
           mkdir -p "$RUNNER_TEMP/vzk-build"
           arduino-cli compile --fqbn "$FQBN" --build-property upload.maximum_size=2031616 --output-dir "$RUNNER_TEMP/vzk-build" "$src" 2>&1 | tee ci-output/firmware-build.log
           python3 - "$src" "$RUNNER_TEMP/vzk-build" <<'PY'

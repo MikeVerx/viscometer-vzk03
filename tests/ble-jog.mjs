@@ -8,7 +8,7 @@ async function simulate(src,event,latency){
  const clearTimeout=id=>{events=events.filter(e=>e.id!==id);};
  const nap=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  const element=()=>({listeners:{},classList:{add(){},remove(){}},setPointerCapture(){},addEventListener(n,f){this.listeners[n]=f;}});
- const controls={up:element(),down:element(),cmdError:element(),jogDiagnostics:element()};
+ const controls={up:element(),down:element(),cmdError:element(),jogDiagnostics:element(),finiteJog:element()};
  const $=id=>controls[id];
  const window=element(),document=element();
  const performance={now:()=>now};
@@ -56,7 +56,7 @@ async function simulate(src,event,latency){
  function evalSource(){
   const ble=src.slice(src.indexOf("let bleDevice="),src.indexOf("function downloadText"));
   const req=src.slice(src.indexOf("async function request("),src.indexOf("function queueSetting"));
-  const jog=src.slice(src.indexOf("function renderJog("),src.indexOf("function buildSpeeds"));
+  const jog=src.slice(src.indexOf("function renderJog("),src.indexOf("function renderFiniteJog("));
   return eval(ble.replace(/const nap=.*?;\n/,'')+req+'\n'+jog+`
     bleDevice={gatt:{connected:true,disconnect(){if(this.connected){this.connected=false;connected=false;onBleDisconnect();}}}};
     bleRX={writeValueWithResponse:write};bleTX={readValue:read};
@@ -127,3 +127,48 @@ assert.ok(expired.stopped);
 assert.ok(expired.diagnostics.includes('пуск 1/1/1, продления 1/1/0'));
 assert.ok(expired.diagnostics.includes('Ответ прибора: expired'));
 console.log('BLE jog hold, release, blur, lost capture, disconnect, and lease expiry passed');
+
+// The one-shot form requires fresh capability telemetry and a deliberate submission.
+const finiteControls = Object.fromEntries(['finiteJog','finiteDirection','finiteCountChoice','finiteSteps','finiteRPM','finiteStart','finiteStatus','finiteCustom'].map(id => [
+ id, {value:'',hidden:false,disabled:false,checkValidity(){return this.valid!==false;},addEventListener(){}}
+]));
+finiteControls.finiteDirection.value='up';
+finiteControls.finiteCountChoice.value='100';
+finiteControls.finiteRPM.value='120';
+const ready={state:'idle',moving:false,rotor:0,bounds:true,position:100,height:250};
+const finiteUI=script.slice(script.indexOf('function renderFiniteJog('),script.indexOf('function buildSpeeds('));
+const fixture=new Function('$','request','ready','text',`
+ const hosted=true,bleEpoch=2,held=null,traceBusy=false,reportBusy=false,stopPending=false;
+ let finitePending=false,finiteNeedsSnapshot=false,finiteSnapshotEpoch=bleEpoch;
+ const bleConnected=()=>true;
+ let lastState=ready;
+ ${finiteUI}
+ return {setState(state){lastState=state;renderFiniteJog(state);},refresh(){finiteNeedsSnapshot=false;renderFiniteJog(lastState);}};
+`);
+const finiteRequests=[];
+let finishRequest;
+const app=fixture(id=>finiteControls[id],(...args)=>{finiteRequests.push(args);return new Promise(done=>{finishRequest=done;});},ready,()=>{});
+const submit=()=>finiteControls.finiteJog.onsubmit({preventDefault(){}});
+app.setState(ready);
+assert.ok(finiteControls.finiteJog.hidden);
+await submit();
+assert.equal(finiteRequests.length,0);
+app.setState({...ready,finiteJogTicket:56,position:99});
+assert.ok(finiteControls.finiteStart.disabled);
+app.setState({...ready,finiteJogTicket:56,bounds:false});
+assert.ok(finiteControls.finiteStart.disabled);
+app.setState({...ready,finiteJogTicket:56,moving:true});
+assert.ok(finiteControls.finiteStart.disabled);
+app.setState({...ready,finiteJogTicket:56});
+const first=submit();
+await submit();
+assert.deepEqual(finiteRequests,[['finiteJog','up',{steps:'100',rpm:'120',token:56}]]);
+finishRequest(true);
+await first;
+await submit();
+assert.equal(finiteRequests.length,1);
+app.setState({...ready,finiteJogTicket:57});
+app.refresh();
+assert.equal(finiteRequests.length,1);
+assert.ok(!finiteControls.finiteStart.disabled);
+console.log('Finite jog form capability, boundaries, and single submission passed');

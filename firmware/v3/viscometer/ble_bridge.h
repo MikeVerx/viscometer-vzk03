@@ -22,8 +22,8 @@ struct Lock{Lock(){xSemaphoreTake(mutex,portMAX_DELAY);}~Lock(){xSemaphoreGive(m
 int hex(char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1;}
 String decode(const String& s){String out;out.reserve(s.length());for(unsigned i=0;i<s.length();++i){char c=s[i];if(c=='+' ){out+=' ';continue;}if(c=='%'&&i+2<s.length()){int a=hex(s[i+1]),b=hex(s[i+2]);if(a>=0&&b>=0){char v=(char)(a*16+b);if(v==0)return "";out+=v;i+=2;continue;}}out+=c;}return out;}
 bool params(const String& s){rpcParamCount=0;int a=0;while(a<(int)s.length()){if(rpcParamCount>=20)return false;int b=s.indexOf('&',a);if(b<0)b=s.length();int eq=s.indexOf('=',a);if(eq<a||eq>=b)return false;String k=decode(s.substring(a,eq)),v=decode(s.substring(eq+1,b));if(!k.length())return false;for(unsigned i=0;i<rpcParamCount;++i)if(rpcParams[i].key==k)return false;rpcParams[rpcParamCount++]={k,v};a=b+1;}return true;}
-void handle(const String& frame,uint32_t age){
- rpcCapture.reset(0);rpcActive=true;rpcParamCount=0;
+void handle(const String& frame,uint32_t age,uint32_t requestGeneration){
+ rpcCapture.reset(0);rpcActive=true;rpcParamCount=0;rpcBleGeneration=requestGeneration;
  int space=frame.indexOf(' '),q=frame.indexOf('?');String method=space>0?frame.substring(0,space):String("");String path=space>0?frame.substring(space+1,q<0?frame.length():q):String("");
  bool valid=space>0&&(q<0||q>space)&&params(q<0?String(""):frame.substring(q+1));double off=0;
  if(valid&&apiHasArg("offset"))valid=argNum("offset",off,0,2000000)&&floor(off)==off;rpcCapture.reset((size_t)off);
@@ -39,7 +39,7 @@ void handle(const String& frame,uint32_t age){
  else if(method=="GET"&&path=="/reference.csv")refCsv();
  else if(method=="GET"&&path=="/export.csv")csv();
  else apiSend(404,"text/plain","Unknown RPC route");
- rpcActive=false;rpcParamCount=0;
+ rpcActive=false;rpcParamCount=0;rpcBleGeneration=0;
 }
 struct RxCallbacks:BLECharacteristicCallbacks{
  void onWrite(BLECharacteristic* c) override {
@@ -50,10 +50,10 @@ struct RxCallbacks:BLECharacteristicCallbacks{
   if(msg[0]=='?'&&ready){if(msg=="?"){tx->setValue(header);return;}int comma=msg.indexOf(',');if(comma<2)return;double off,len;if(!parseNum(msg.substring(1,comma),off)||!parseNum(msg.substring(comma+1),len)||off<0||len<1||len>CHUNK||floor(off)!=off||floor(len)!=len||off>output.length())return;size_t n=min((size_t)len,(size_t)(output.length()-(size_t)off));tx->setValue((const uint8_t*)output.c_str()+(size_t)off,n);}
  }
 };
-struct StopCallbacks:BLECharacteristicCallbacks{void onWrite(BLECharacteristic* c) override{if(c->getValue()=="!"){Lock g;++generation;pending="";input="";busy=ready=false;bleStopRequested.store(true);}}};
+struct StopCallbacks:BLECharacteristicCallbacks{void onWrite(BLECharacteristic* c) override{if(c->getValue()=="!"){Lock g;++generation;if(bleActiveGeneration.load())bleActiveGeneration.store(generation);pending="";input="";busy=ready=false;bleStopRequested.store(true);}}};
 struct ServerCallbacks:BLEServerCallbacks{
- void onConnect(BLEServer*) override {Lock g;++generation;input="";pending="";output="";busy=ready=false;tx->setValue("P");}
- void onDisconnect(BLEServer*) override {Lock g;++generation;input="";pending="";output="";busy=ready=false;advertise=true;}
+ void onConnect(BLEServer*) override {Lock g;bleActiveGeneration.store(++generation);input="";pending="";output="";busy=ready=false;tx->setValue("P");}
+ void onDisconnect(BLEServer*) override {Lock g;++generation;bleActiveGeneration.store(0);input="";pending="";output="";busy=ready=false;advertise=true;}
 };
 }
 namespace BleBridge {
@@ -221,5 +221,5 @@ void bleServiceLoop(){using namespace BleBridge;if(!started)return;
   Serial.println("BLE: startup window completed");
  }
  String frame;uint32_t stamp=0,gen=0;bool adv=false;{Lock g;if(advertise){advertise=false;adv=true;}if(busy&&pending.length()){frame=pending;pending="";stamp=queuedAt;gen=generation;}}
- if(adv)BLEDevice::startAdvertising();if(!frame.length())return;handle(frame,millis()-stamp);{Lock g;if(gen==generation){output=rpcCapture.body;header=String("R")+String(rpcCapture.status)+","+String((unsigned)rpcCapture.total)+","+String(output.length());ready=true;busy=false;tx->setValue(header);}}
+ if(adv)BLEDevice::startAdvertising();if(!frame.length())return;handle(frame,millis()-stamp,gen);{Lock g;if(gen==generation){output=rpcCapture.body;header=String("R")+String(rpcCapture.status)+","+String((unsigned)rpcCapture.total)+","+String(output.length());ready=true;busy=false;tx->setValue(header);}}
 }
