@@ -21,7 +21,7 @@
  <p class="hint" id="finiteStatus" role="status"></p>
  <button class="primary" id="finiteStart" disabled>Выполнить ход</button>
 </form>
-<div class="bar"><button id="setUp">Set Up</button><button id="setDown">Set Down</button></div><div class="bar"><button id="goUp" class="small">К верхней границе</button><button id="goDown" class="small">К нижней границе</button></div><p class="hint">Стрелки работают при удержании. После задания границ — рабочая скорость. Без концевика следите за головкой; после перезапуска заново задайте обе границы. Не доводите до механического упора.</p></div>
+<div class="bar"><button id="setUp">Set Up</button><button id="setDown">Set Down</button></div><div class="bar"><button id="goUp" class="small">К верхней границе</button><button id="goDown" class="small">К нижней границе</button></div><p class="hint">Стрелки работают при удержании. На прошивке 3.3.8 Set Up и Set Down можно задавать в любом порядке. После задания границ используется рабочая скорость. После перезапуска проверьте границы. Следите за головкой и не доводите её до механического упора.</p></div>
 <div class="card"><h2>Ротор</h2><div class="grid2"><div><label for="testRPM">Скорость теста, RPM</label><input id="testRPM" type="number" min="1" max="300" step="1" value="10"></div><div><label for="direction">Направление</label><select id="direction"><option value="0">Прямое</option><option value="1">Обратное</option></select></div></div><div class="bar"><button class="primary" id="rotorTest">Проверить · 5 с</button></div><p class="hint">Тест после разгона работает пять секунд на заданной скорости, затем останавливается. Без контакта ротора со стаканом.</p></div>
 <div class="card"><h2>Телеметрия</h2><div class="metrics"><div class="metric"><small>Вес</small><strong id="mass">—</strong><span>г</span></div><div class="metric"><small>Ротор</small><strong id="rotor">—</strong><span>RPM задано</span></div><div class="metric"><small>Ось Z</small><strong id="lift">—</strong><span>RPM задано</span></div></div><p class="hint">HX711: <span id="raw">—</span> · Δ веса: <span id="delta">—</span> г</p><details class="hint"><summary>Сохранённая калибровка весов</summary>Коэффициент: <span id="scaleFactor">—</span> отсч./г<br>Ноль: <span id="scaleOffset">—</span> отсч.</details></div></section>
 <section id="calibration" hidden><div class="card"><h2>Автокалибровка по глицерину</h2><p class="hint">1,6 мл · стакан Ø25 мм · ротор Ø22,5 мм. Значение эталона расчётное, не сертифицированное. Температура задаётся вручную.</p><div class="grid2"><div><label for="refVisc">Эталон, мПа·с</label><input id="refVisc" type="number" min="0.01" step="any" value="378"></div><div><label for="refTemp">Температура, °C</label><input id="refTemp" type="number" min="0" max="100" step="0.1" value="22"></div><div><label for="pointCount">Количество скоростей</label><input id="pointCount" type="number" min="1" max="16" value="5"></div><div><label>Скорости, RPM</label><span class="hint">По возрастанию</span></div></div><div id="speedFields" class="points"></div><div class="grid2"><div><label for="settle">Стабилизация, с</label><input id="settle" type="number" min="2" max="15" value="5"></div><div><label for="duration">Сбор показаний, с</label><input id="duration" type="number" min="4" max="15" value="10"></div></div><p class="hint">Установите стакан и задайте границы Z. При пуске головка опустится, прибор снимет ноль и проведёт все точки автоматически, без остановки ротора между скоростями.</p><button id="refStart" class="primary full">Пуск автокалибровки · стакан установлен</button></div>
@@ -94,7 +94,15 @@ async function request(action,value='',extra={},quiet=false,jog=null){
 function queueSetting(action,value){settingsPending=settingsPending.then(()=>request(action,value));return settingsPending;}
 function pair(a,b,action){for(const [x,y] of [[a,b],[b,a]]){$(x).addEventListener('input',()=>{if($(x).value!=='')$(y).value=$(x).value;});$(x).addEventListener('change',()=>{if($(x).checkValidity())queueSetting(action,$(x).value);else $('cmdError').textContent='Скорость вне диапазона';});}}
 pair('lr','ln','liftSpeed');pair('wr','wn','workSpeed');
-for(const a of ['setUp','setDown','goUp','goDown'])$(a).onclick=async()=>{release();await settingsPending;await request(a);};
+
+for(const a of ['goUp','goDown'])$(a).onclick=async()=>{release();await settingsPending;await request(a);};
+for(const a of ['setUp','setDown'])$(a).onclick=async()=>{
+ if(finitePending)return;
+ release();
+ finitePending=true;renderFiniteJog(lastState);
+ try{await settingsPending;await request(a);}
+ finally{finitePending=false;finiteNeedsSnapshot=true;renderFiniteJog(lastState);}
+};
 $('stop').onclick=async()=>{if(hosted&&bleConnected()){stopPending=true;bleEpoch++;release('СТОП на сайте');try{await bleQueue.catch(()=>{});await bleStop.writeValueWithResponse(encoder.encode('!'));text('cmdError','СТОП отправлен. Проверьте остановку на приборе.');}catch{text('cmdError','СТОП не подтверждён: нажмите физическую кнопку X.');}finally{stopPending=false;initial=true;}}else{release('СТОП на сайте');request('stop');}};$('direction').onchange=()=>queueSetting('direction',$('direction').value);$('rotorTest').onclick=async()=>{await settingsPending;if($('testRPM').reportValidity())request('rotorTest',$('testRPM').value);};
 // One start per press. Renewal never starts a stopped jog.
 function renderJog(h){
@@ -156,16 +164,23 @@ function renderFiniteJog(d){
  const supported=hosted&&bleConnected()&&finiteSnapshotEpoch===bleEpoch&&Number.isInteger(d?.finiteJogTicket)&&d.finiteJogTicket>0;
  $('finiteJog').hidden=!supported;
  if(!supported)return;
+ const setup=!d.bounds&&d.finiteSetupJog===true;
  const busy=finitePending||finiteNeedsSnapshot||traceBusy||reportBusy||stopPending||!!held;
- const ready=d.state==='idle'&&!d.moving&&d.rotor===0&&d.bounds;
+ const ready=(d.state==='idle'||(setup&&d.state==='wifi'))&&!d.moving&&d.rotor===0&&(d.bounds||setup);
  const direction=$('finiteDirection').value;
  const steps=Number($('finiteCountChoice').value==='custom'?$('finiteSteps').value:$('finiteCountChoice').value);
- const room=direction==='up'?d.position:d.height-d.position;
- const inside=Number.isInteger(steps)&&steps>0&&steps<=room;
- $('finiteStart').disabled=busy||!ready||!direction||!inside||!$('finiteRPM').checkValidity();
- text('finiteStatus',busy?'Получение состояния прибора…':!d.bounds?'Подтвердите границы Set Up и Set Down.':
-  !ready?'Дождитесь остановки прибора.':!direction?'Выберите направление.':
-  !inside?'Ход в этом направлении ограничен '+Math.max(0,room)+' командными шагами.':'');
+ const low=setup?(d.setupTop??-320000):0;
+ const high=setup?(d.setupBottom??320000):d.height;
+ const room=direction==='up'?d.position-low:high-d.position;
+ const maxSteps=setup?1000:320000,maxRPM=setup?37.5:120;
+ const rpm=Number($('finiteRPM').value);
+ $('finiteSteps').max=maxSteps;$('finiteRPM').max=maxRPM;
+ const inside=d.position>=low&&d.position<=high&&Number.isInteger(steps)&&steps>0&&steps<=Math.min(room,maxSteps);
+ const validRPM=rpm>=1&&rpm<=maxRPM&&$('finiteRPM').checkValidity();
+ $('finiteStart').disabled=busy||!ready||!direction||!inside||!validRPM;
+ text('finiteStatus',busy?'Получение состояния прибора…':!ready?(d.bounds||setup?'Дождитесь остановки прибора.':'Подтвердите границы Set Up и Set Down.'):
+  !direction?'Выберите направление.':!inside?'Ход в этом направлении ограничен '+Math.max(0,Math.min(room,maxSteps))+' командными шагами.':
+  !validRPM?'Укажите скорость от 1 до '+String(maxRPM).replace('.',',')+' об/мин.':setup?'Настройка границ: до 1000 шагов, не выше 37,5 об/мин.':'');
 }
 $('finiteCountChoice').onchange=()=>{
  $('finiteCustom').hidden=$('finiteCountChoice').value!=='custom';
@@ -231,7 +246,8 @@ const measuring=!d.refRun&&['lower','zero','ramp','settle','measure','return'].i
 text('measureStatus',measuring?(states[d.state]??d.state)+(d.state==='measure'?' · '+Math.min(10,Math.floor(d.elapsed/1000))+'/10 с':''):(d.measureFinished?(d.measureReason||'Промер завершён'):'Ожидание запуска'));
 $('measureProgress').value=!d.refRun&&d.state==='measure'?Math.min(10,d.elapsed/1000):(!d.refRun&&d.measureAccepted?10:(!d.refRun&&d.measureFinished?Math.min(10,d.measureSeconds||0):0));
 text('measureQuality',Number.isFinite(d.viscosity)&&d.viscosity<0?'Обратный знак: число сохранено как диагностическая оценка, не физическая вязкость.':'');
-text('boundsTag',d.bounds?'Границы заданы':'Настройка');text('heightStatus',d.bounds?'Позиция '+d.position+' / '+d.height+' шагов.':'Позиция '+d.position+' шагов. '+(d.settingLower?'Выставьте рабочую глубину и нажмите Set Down.':'Выставьте верх и нажмите Set Up.'));$('goUp').disabled=$('goDown').disabled=!d.bounds||d.moving||d.state!=='idle';
+const setupHint=d.finiteSetupJog===true?(d.setupTop==null?(d.setupBottom==null?'Выставьте любую границу: Set Up или Set Down.':'Низ сохранён. Выставьте верх и нажмите Set Up.'):'Верх сохранён. Выставьте низ и нажмите Set Down.'):(d.settingLower?'Выставьте рабочую глубину и нажмите Set Down.':'Выставьте верх и нажмите Set Up.');
+text('boundsTag',d.bounds?'Границы заданы':'Настройка');text('heightStatus',d.bounds?'Позиция '+d.position+' / '+d.height+' шагов.':'Позиция '+d.position+' шагов. '+setupHint);$('goUp').disabled=$('goDown').disabled=!d.bounds||d.moving||d.state!=='idle';
 text('calReady',d.fluidValid?(d.qualityWarnings?'Сохранена · экспериментальная':'Калибровка есть'):(d.refFinished?'Не активирована · см. причину':'Нет калибровки'));text('range',d.fluidValid?'Диапазон калибровки '+fmt(d.calLo,0)+'–'+fmt(d.calHi,0)+' RPM · эталон '+fmt(d.calRef,1)+' мПа·с при '+fmt(d.calTemp,1)+' °C. Используйте тот же объём и геометрию.':'Сначала выполните калибровку вязкости.');
 text('calStatus',(d.refRun?'Точка '+d.point+'/'+d.pointCount+' · '+(states[d.state]??d.state):'Завершено точек: '+d.refCount+'/'+d.pointCount)+(d.fluidValid?' · отклонение от прямой (справочно) '+fmt(d.calResidual*100,1)+'%' + (d.qualityWarnings?' · '+[d.qualityWarnings&1?'шумный/слабый сигнал':'',d.qualityWarnings&2?'немонотонность':'',d.qualityWarnings&4?'нелинейность':''].filter(Boolean).join(', '):''):''));let part=d.state==='measure'?.4+.6*Math.min(1,d.elapsed/(d.duration*1000)):d.state==='settle'?.4*Math.min(1,d.elapsed/(d.settle*1000)):0;$('progress').value=d.refRun?100*(d.point-1+part)/d.pointCount:100*d.refCount/d.pointCount;if(!d.refRun&&d.refFinished&&d.refReason)text('calStatus',d.refReason+(d.fluidValid&&!d.refAccepted?' · действует прежняя калибровка':''));
 if(!$('calibration').hidden)drawRefCurve(d.points);
