@@ -18,6 +18,7 @@
 #include <initializer_list>
 #include "config.h"
 #include "motion_core.h"
+#include "revolution_diagnostics.h"
 #include "viscosity.h"
 #include "page.h"
 #include "wifi_qr.h"
@@ -76,6 +77,17 @@ RawSample* refSamples=nullptr;size_t rawCapacity=0,rawCount=0;bool rawComplete=f
 // Snapshots are taken at the start of each run, not reconstructed from later settings.
 struct RunMeta {uint32_t id=0;int32_t height=0,offset=0;float factor=0,ref=0,temp=0,refTemp=0,rpm=0;double zero=NAN,zeroSD=NAN,k=NAN,residual=NAN;float lo=0,hi=0;uint16_t settle=0,duration=0;bool reverse=false,accepted=false,finished=false;};
 RunMeta refMeta,measureMeta;uint32_t runId=0;String refReason,measureReason;
+constexpr unsigned MAX_SERIES=10;
+struct SeriesPoint {
+ double before=NAN,after=NAN,raw=NAN,span=NAN,turnMean=NAN,estimate=NAN;
+ unsigned turns=0,beforeN=0,afterN=0,rawN=0;
+ bool beforeComplete=false,afterComplete=false;
+};
+SeriesPoint series[MAX_SERIES];
+unsigned seriesSize=0,seriesDone=0,zeroRetry=0;
+bool seriesActive=false,afterStop=false;
+RevolutionDiagnostics::Accumulator rotation(STEPS_PER_REV,1);
+void finishSeries(const String& reason);
 FluidCal measureCal={};
 struct BlockSample {float delta;uint16_t n;uint8_t point,second;};
 BlockSample refBlocks[MAX_POINTS*15],measureBlocks[15];unsigned refBlockCount=0,measureBlockCount=0;
@@ -158,6 +170,7 @@ bool rotor(float rpm){
 void enter(State s){state=s;stateAt=millis();}
 void halt(const String& reason,bool fault){
  if(refRun&&!refMeta.finished){refMeta.finished=true;refReason=reason+(fluidValid?String("; прежняя калибровка сохранена"):String("; активной калибровки нет"));}else if(!refRun&&measureMeta.id&&!measureMeta.finished&&(state==LOWER||state==ZERO||state==RAMP||state==SETTLE||state==MEASURE)){measureMeta.finished=true;measureReason=reason;}
+ if(seriesActive)finishSeries(reason);
  bool interruptedAuto=owner==AUTO_MOVE&&moving();rotorStop();stopLift();if(interruptedAuto)forgetZReferences();refRun=false;errorText=fault?reason:String("");notice=reason;enter(fault?FAULT:IDLE);}
 void fail(const String& msg){halt(msg,true);}
 void abortRun(){finiteJogTicket.invalidate();halt("Остановлено",false);}
@@ -211,12 +224,20 @@ void returnTop(){float speed=workRPM;rotorStop();refRun=false;if(!boundsReady())
 String runError(bool reference,float rpm){if(state!=IDLE||moving()||rotorActual>0)return "Прибор занят";if(!storageOK||!liftTimer)return "Ошибка памяти или таймера";if(!boundsReady())return "Задайте Set Up и Set Down";if(!scaleSafe())return "HX711: нет сигнала или перегрузка";if(!reference&&(!fluidValid||rpm<fluid.lo||rpm>fluid.hi||!isfinite(empiricalSensitivity(fluid.points,fluid.pointsCount,fluid.ref,rpm))||empiricalSensitivity(fluid.points,fluid.pointsCount,fluid.ref,rpm)==0))return "Нет калибровки для этих RPM";if(!reference&&count>=HISTORY_MAX)return "История заполнена: выгрузите CSV";return "";}
 constexpr float AUTO_DESCENT_RPM = 100.0f;
 static_assert(AUTO_DESCENT_RPM <= LIFT_MAX, "Automatic descent exceeds the lift speed limit");
-bool beginRun(bool reference){String e=runError(reference,rotorTarget);if(e.length()){notice=e;return false;}refRun=reference;pointIndex=0;refCount=reference?0:refCount;result=NAN;deltaGrams=NAN;notice=reference?"Автокалибровка началась":"Промер начался";
+bool beginRun(bool reference,unsigned runs=0){String e=runError(reference,rotorTarget);if(e.length()){notice=e;return false;}refRun=reference;pointIndex=0;refCount=reference?0:refCount;result=NAN;deltaGrams=NAN;notice=reference?"Автокалибровка началась":"Промер начался";
   RunMeta m;m.id=++runId;m.height=workHeight;m.offset=scaleOffset;m.factor=scaleFactor;m.ref=reference?refVisc:fluid.ref;m.temp=reference?refTemp:measurementTemp;m.refTemp=reference?refTemp:fluid.temp;m.rpm=reference?0:rotorTarget;m.k=reference?NAN:empiricalSensitivity(fluid.points,fluid.pointsCount,fluid.ref,rotorTarget);m.residual=reference?NAN:fluid.residual;m.lo=reference?speeds[0]:fluid.lo;m.hi=reference?speeds[pointCount-1]:fluid.hi;m.settle=settleMs/1000;m.duration=pointDuration()/1000;m.reverse=reverseRotor;
-  if(reference){refMeta=m;refReason="В процессе";refBlockCount=0;for(unsigned i=0;i<MAX_POINTS;i++){refRawNoise[i]=NAN;refSeconds[i]=0;refIncomplete[i]=false;}}else{measureMeta=m;measureReason="В процессе";measureCal=fluid;measureRawCount=measureBlockCount=0;}
+  if(reference){refMeta=m;refReason="В процессе";refBlockCount=0;for(unsigned i=0;i<MAX_POINTS;i++){refRawNoise[i]=NAN;refSeconds[i]=0;refIncomplete[i]=false;}}else{measureMeta=m;measureReason="В процессе";measureCal=fluid;measureRawCount=measureBlockCount=0;
+    seriesSize=runs;seriesDone=zeroRetry=0;seriesActive=runs>0;afterStop=false;
+    if(seriesActive)for(auto& item:series)item=SeriesPoint{};
+  }
   enter(LOWER);long d=workHeight-pos();if(d>0){if(!liftMove(1,d,AUTO_DESCENT_RPM,AUTO_MOVE)){fail("Опускание недоступно");return false;}}else beginZero();return true;}
 void startLocal(){String e=runError(false,rotorTarget);if(e.length()){notice=e;return;}enter(CUP);}
-void startPoint(){pointStats.clear();secondStats.clear();blockStats.clear();low=high=NAN;secondSlot=0;missingBlock=false;deltaGrams=NAN;usedSeq=sampleSeq;enter(MEASURE);}
+void startPoint(){pointStats.clear();secondStats.clear();blockStats.clear();low=high=NAN;secondSlot=0;missingBlock=false;deltaGrams=NAN;usedSeq=sampleSeq;
+ if(seriesActive){
+   const uint32_t hz=lroundf(rotorActual*STEPS_PER_REV/60.0f);
+   rotation=RevolutionDiagnostics::Accumulator(STEPS_PER_REV,max(1UL,(unsigned long)hz/5));
+ }
+ enter(MEASURE);}
 // Equal-duration, non-overlapping 1 s windows. No auto-tare during rotation.
 void flushSecond(){
  if(secondStats.n<5)missingBlock=true;
@@ -229,9 +250,38 @@ void flushSecond(){
 }
 void flushTare(){if(tareBlock.n<5)tareMissing=true;if(tareBlock.n)tareBlocks.push(tareBlock.mean);tareBlock.clear();}
 
+void finishSeries(const String& reason){
+ unsigned valid=0;
+ for(unsigned i=0;i<seriesDone;++i)if(isfinite(series[i].estimate))++valid;
+ measureMeta.accepted=valid>0;measureMeta.finished=true;
+ measureReason="Экспериментальная серия: "+String(valid)+"/"+String(seriesSize);
+ if(valid<seriesSize)measureReason+=" · неполная";
+ if(reason.length())measureReason+=" · "+reason;
+ seriesActive=false;afterStop=false;
+}
+void nextSeriesCycle(){
+ ++seriesDone;zeroRetry=0;afterStop=false;
+ if(seriesDone==seriesSize){finishSeries("");notice=measureReason;returnTop();return;}
+ measureRawCount=measureBlockCount=0;result=deltaGrams=NAN;
+ beginZero();
+}
 void completePoint(){
   flushSecond();
   if(refRun&&!pointStats.n){fail("Нет отсчётов HX711 в точке калибровки");return;}
+  if(seriesActive){
+    auto& item=series[seriesDone];
+    const auto diagnostic=rotation.summary();
+    item.raw=pointStats.n?pointStats.mean:NAN;item.rawN=pointStats.n;
+    item.span=diagnostic.span;item.turnMean=diagnostic.mean;item.turns=diagnostic.turns;
+    if(!missingBlock&&blockStats.n==pointDuration()/1000&&pointStats.n>=20){
+      const double delta=item.raw-item.before;
+      if(goodSignal(delta,hypot(blockStats.sd(),zeroNoise))){
+        const double estimated=measurementEstimate(delta,measureMeta.k,rotorTarget);
+        if(isfinite(estimated)&&estimated>=0)item.estimate=estimated;
+      }
+    }
+    rotorStop();afterStop=true;zeroRetry=0;beginZero();return;
+  }
   if(!refRun&&!pointStats.n){measureMeta.finished=true;measureReason=notice="Нет отсчётов HX711 за 10 с; расчёт невозможен";returnTop();return;}
   // Every fresh valid ADC reading has equal weight in a measurement. Windows are for display and diagnostics.
   double d=pointStats.mean-zeroRaw,noise=hypot(blockStats.sd(),zeroNoise);deltaGrams=d/scaleFactor;
@@ -275,13 +325,31 @@ void cycle(){
   if(state==LOWER&&!moving()){if(pos()!=workHeight){forgetZReferences();fail("Низ не достигнут");return;}beginZero();return;}
   if(state==RETURN_HOME&&!moving()){if(pos()!=0){forgetZReferences();fail("Верх не достигнут");return;}lastReturnMs=millis()-returnStarted;enter(IDLE);return;}
   if(state==ZERO||state==RAMP||state==SETTLE||state==MEASURE){if(!scaleSafe()){fail("HX711: сигнал/перегрузка");return;}}
-  if(state==ZERO){if(elapsed<TARE_WAIT_MS){usedSeq=sampleSeq;return;}if(elapsed>=TARE_WAIT_MS+TARE_SAMPLE_MS){flushTare();if(!tareStats.n){fail("Нет отсчётов нуля HX711");return;}zeroRaw=tareStats.mean;zeroNoise=tareBlocks.sd();auto& m=refRun?refMeta:measureMeta;m.zero=zeroRaw;m.zeroSD=zeroNoise;if(refRun)refZeroRaw=zeroRaw;startRamp(refRun?speeds[0]:rotorTarget,RAMP);return;}unsigned slot=(elapsed-TARE_WAIT_MS)/1000;if(slot!=tareSlot){flushTare();tareSlot=slot;}if(sample(tareStats))tareBlock.push(raw);return;}
+  if(state==ZERO){if(elapsed<TARE_WAIT_MS){usedSeq=sampleSeq;return;}if(elapsed>=TARE_WAIT_MS+TARE_SAMPLE_MS){flushTare();
+   if(seriesActive){
+     auto& item=series[seriesDone];
+     const bool complete=!tareMissing&&tareBlocks.n==TARE_SAMPLE_MS/1000;
+     const double value=tareStats.n?tareStats.mean:NAN;
+     if(afterStop){item.after=value;item.afterN=tareStats.n;item.afterComplete=complete;}
+     else{item.before=value;item.beforeN=tareStats.n;item.beforeComplete=complete;}
+     if(!complete&&zeroRetry++==0){beginZero();return;}
+     if(afterStop||!complete){
+       if(!complete)item.estimate=NAN;
+       nextSeriesCycle();return;
+     }
+   }
+   if(!tareStats.n){fail("Нет отсчётов нуля HX711");return;}zeroRaw=tareStats.mean;zeroNoise=tareBlocks.sd();auto& m=refRun?refMeta:measureMeta;m.zero=zeroRaw;m.zeroSD=zeroNoise;if(refRun)refZeroRaw=zeroRaw;startRamp(refRun?speeds[0]:rotorTarget,RAMP);return;}unsigned slot=(elapsed-TARE_WAIT_MS)/1000;if(slot!=tareSlot){flushTare();tareSlot=slot;}if(sample(tareStats))tareBlock.push(raw);return;}
   if(state==RAMP||state==ROTOR_TEST){float f=min(1.0f,elapsed/(float)rampMs);float rpm=max(1.0f,rampFrom+(rampTo-rampFrom)*f);if(f>=1||millis()-lastRotorUpdate>=30){lastRotorUpdate=millis();if(!rotor(rpm)){fail("Ротор не запущен");return;}}if(f>=1){enter(state==ROTOR_TEST?TEST_HOLD:SETTLE);}return;}
   if(state==TEST_HOLD){if(elapsed>=5000){rotorStop();notice="Тест ротора завершён";enter(IDLE);}return;}
   if(state==SETTLE){if(elapsed>=settleMs)startPoint();return;}
   if(state==MEASURE){if(elapsed>=pointDuration()){completePoint();return;}
     unsigned slot=elapsed/1000;if(slot!=secondSlot){if(slot!=secondSlot+1)missingBlock=true;flushSecond();secondSlot=slot;}
-    if(sample(pointStats)){secondStats.push(raw);RawSample r={(int32_t)raw,(uint16_t)elapsed,(uint8_t)pointIndex,0};if(refRun){if(rawCount<rawCapacity)refSamples[rawCount++]=r;else rawTruncated=true;}else{if(measureRawCount<15*90)measureSamples[measureRawCount++]=r;}}return;}
+    if(sample(pointStats)){
+      if(seriesActive){
+        const uint32_t hz=lroundf(rotorActual*STEPS_PER_REV/60.0f);
+        rotation.sample(uint64_t(elapsed)*hz/1000,raw);
+      }
+      secondStats.push(raw);RawSample r={(int32_t)raw,(uint16_t)elapsed,(uint8_t)pointIndex,0};if(refRun){if(rawCount<rawCapacity)refSamples[rawCount++]=r;else rawTruncated=true;}else{if(measureRawCount<15*90)measureSamples[measureRawCount++]=r;}}return;}
 
 }
 bool weightCapture=false;
@@ -363,7 +431,21 @@ String csvMeta(const RunMeta& m){return String(m.id)+","+String(m.height)+","+St
 void csv(){unsigned n;bool idle;{Guard g;n=count;idle=(state==IDLE||state==FAULT||state==WIFI_BANNER)&&!moving()&&rotorActual==0;}if(!idle){apiSend(409,"text/plain","Выгрузка после завершения движения");return;}apiHeader("Content-Disposition","attachment; filename=vzk03.csv");apiLength(CONTENT_LENGTH_UNKNOWN);apiSend(200,"text/csv","number,min_mPa_s,mean_mPa_s,max_mPa_s,rpm,temp_C,run_id,height_steps,scale_adc_per_g,scale_offset_adc,tare_adc,tare_1s_sd_adc,ref_mPa_s,ref_temp_C,k,residual_fraction,cal_min_rpm,cal_max_rpm,reverse,settle_s,duration_s,seconds_count,delta_adc_1s,delta_adc_2s,delta_adc_3s,delta_adc_4s,delta_adc_5s,delta_adc_6s,delta_adc_7s,delta_adc_8s,delta_adc_9s,delta_adc_10s,delta_adc_11s,delta_adc_12s,delta_adc_13s,delta_adc_14s,delta_adc_15s,quality_flags\r\n");
  for(unsigned i=0;i<n;++i){Result r;{Guard g;r=history[i];}String row=String(r.id)+","+numeric(r.low)+","+numeric(r.mean)+","+numeric(r.high)+","+numeric(r.rpm)+","+numeric(r.temp)+","+csvMeta(r.meta)+","+String(r.secondsCount);for(unsigned j=0;j<15;++j){row+=",";if(isfinite(r.seconds[j]))row+=numeric(r.seconds[j]);}row+=","+String((unsigned)r.quality)+"\r\n";apiContent(row);if(!apiConnected())return;}apiContent("");}
 String pointJson(const RefPoint& p){return "["+numeric(p.rpm)+","+numeric(p.delta)+","+numeric(p.noise)+","+String(p.n)+"]";}
-void reportMeta(){String s;{Guard g;if((state==IDLE||state==FAULT)&&!moving()&&rotorActual==0){s=String("{\"version\":")+quoted(VERSION)+",\"runId\":"+String(runId)+",\"count\":"+String(count)+",\"height\":"+String(workHeight)+",\"homed\":"+jsonBool(homed)+",\"heightValid\":"+jsonBool(heightValid)+",\"bounds\":"+jsonBool(boundsReady())+",\"factor\":"+String((double)scaleFactor,10)+",\"offset\":"+String(scaleOffset)+",\"stepsPerRev\":"+String(STEPS_PER_REV)+",\"leadMM\":"+numeric(SCREW_LEAD_MM)+",\"ref\":"+metaJson(refMeta)+",\"measure\":"+metaJson(measureMeta)+",\"refReason\":"+quoted(refReason)+",\"measureReason\":"+quoted(measureReason)+",\"fluidValid\":"+jsonBool(fluidValid)+",\"activeK\":"+finiteK(fluidValid?fluid.k:NAN)+",\"activeRef\":"+numeric(fluidValid?fluid.ref:NAN)+",\"activeTemp\":"+numeric(fluidValid?fluid.temp:NAN)+",\"activeLegacy\":"+jsonBool(fluidValid&&fluid.magic==LEGACY_CAL_MAGIC)+",\"refPoints\":[";
+String seriesReport(){
+ String json=String("{\"requested\":")+String(seriesSize)+",\"points\":[";
+ for(unsigned i=0;i<seriesDone;++i){
+   if(i)json+=',';
+   const auto& p=series[i];
+   json+=String("{\"before\":")+numeric(p.before)+",\"after\":"+numeric(p.after)
+    +",\"shift\":"+numeric(p.after-p.before)+",\"raw\":"+numeric(p.raw)
+    +",\"span\":"+numeric(p.span)+",\"turnMean\":"+numeric(p.turnMean)
+    +",\"turns\":"+String(p.turns)+",\"estimate\":"+numeric(p.estimate)
+    +",\"beforeN\":"+String(p.beforeN)+",\"afterN\":"+String(p.afterN)+",\"rawN\":"+String(p.rawN)
+    +",\"beforeComplete\":"+jsonBool(p.beforeComplete)+",\"afterComplete\":"+jsonBool(p.afterComplete)+"}";
+ }
+ return json+"]}";
+}
+void reportMeta(){String s;{Guard g;if((state==IDLE||state==FAULT)&&!moving()&&rotorActual==0){s=String("{\"version\":")+quoted(VERSION)+",\"series\":"+seriesReport()+",\"runId\":"+String(runId)+",\"count\":"+String(count)+",\"height\":"+String(workHeight)+",\"homed\":"+jsonBool(homed)+",\"heightValid\":"+jsonBool(heightValid)+",\"bounds\":"+jsonBool(boundsReady())+",\"factor\":"+String((double)scaleFactor,10)+",\"offset\":"+String(scaleOffset)+",\"stepsPerRev\":"+String(STEPS_PER_REV)+",\"leadMM\":"+numeric(SCREW_LEAD_MM)+",\"ref\":"+metaJson(refMeta)+",\"measure\":"+metaJson(measureMeta)+",\"refReason\":"+quoted(refReason)+",\"measureReason\":"+quoted(measureReason)+",\"fluidValid\":"+jsonBool(fluidValid)+",\"activeK\":"+finiteK(fluidValid?fluid.k:NAN)+",\"activeRef\":"+numeric(fluidValid?fluid.ref:NAN)+",\"activeTemp\":"+numeric(fluidValid?fluid.temp:NAN)+",\"activeLegacy\":"+jsonBool(fluidValid&&fluid.magic==LEGACY_CAL_MAGIC)+",\"refPoints\":[";
  if(refMeta.id)for(unsigned i=0;i<refCount;++i){if(i)s+=',';const auto& p=refPoints[i];s+="["+numeric(p.rpm)+","+numeric(p.delta)+","+numeric(p.noise)+","+String(p.n)+","+numeric(refRawNoise[i])+","+String(refSeconds[i])+"]";}
  s+="],\"activePoints\":[";if(fluidValid)for(unsigned i=0;i<fluid.pointsCount;++i){if(i)s+=',';s+=pointJson(fluid.points[i]);}s+="],\"measurementCalPoints\":[";if(measureMeta.id)for(unsigned i=0;i<measureCal.pointsCount;++i){if(i)s+=',';s+=pointJson(measureCal.points[i]);}s+="]}";}}
  if(!s.length()){apiSend(409,"text/plain","Остановите движение и завершите цикл перед экспортом");return;}apiSend(200,"application/json",s);}
@@ -433,7 +515,9 @@ String executeCommand(){String a=apiArg("action");double v;uint32_t token;
  if(a=="rotorTest"&&liftTimer&&argNum("value",v,1,ROTOR_MAX)){testRPM=v;notice="Тест: 5 секунд на заданной скорости";startRamp(testRPM,ROTOR_TEST);return "";}
  if(a=="direction"&&(apiArg("value")=="0"||apiArg("value")=="1")){bool r=apiArg("value")=="1";if(r!=reverseRotor){if(!storageOK||prefs.putBool("rotReverse",r)!=1)return "Ошибка памяти";reverseRotor=r;invalidateFluid();notice="Направление изменено; нужна калибровка";}return "";}
  if(a=="refStart")return refStart();
- if(a=="start"){double t;if(!argNum("value",v,1,ROTOR_MAX)||!argNum("temp",t,0,100))return "Проверьте RPM и температуру";String e=runError(false,v);if(e.length())return e;rotorTarget=v;measurementTemp=t;return beginRun(false)?String(""):notice;}
+ if(a=="start"){double t,runs=0;
+   if(apiHasArg("runs")&&(!argNum("runs",runs,1,MAX_SERIES)||floor(runs)!=runs))return "Укажите от 1 до 10 промеров";
+   if(!argNum("value",v,1,ROTOR_MAX)||!argNum("temp",t,0,100))return "Проверьте RPM и температуру";String e=runError(false,v);if(e.length())return e;rotorTarget=v;measurementTemp=t;return beginRun(false,(unsigned)runs)?String(""):notice;}
  if(a=="goUp"||a=="goDown"){if(!boundsReady())return "Задайте Set Up и Set Down";int d=a=="goUp"?-1:1;long steps=d<0?pos():workHeight-pos();if(steps==0)return "";return liftMove(d,steps,workRPM,AUTO_MOVE)?String(""):String("Не удалось запустить подъёмник");}
  return "Некорректная команда или значение";
 }
