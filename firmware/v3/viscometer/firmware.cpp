@@ -27,6 +27,11 @@
 #endif
 #ifndef VZK_HOST_TEST
 #include <esp_system.h>
+#include <esp_ota_ops.h>
+#include "ota_bench_crypto.h"
+
+extern "C" bool verifyRollbackLater(){return true;}
+
 #endif
 
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0,U8X8_PIN_NONE);
@@ -46,6 +51,11 @@ std::atomic<bool> bleStopRequested{false};
 std::atomic<uint32_t> bleActiveGeneration{0};
 uint32_t rpcBleGeneration=0,finiteJogGeneration=0;
 FiniteJogTicket finiteJogTicket;
+#ifndef VZK_HOST_TEST
+std::atomic<bool> otaBenchMotionLocked{true},otaBenchNetworkReady{false};
+bool otaBenchPending=false,otaBenchSignatureOK=false,otaBenchSetupOK=false;
+uint32_t otaBenchStarted=0;
+#endif
 bool otaGo=false,otaCancel=false;unsigned otaPct=0;
 uint32_t stateAt=0,lastDraw=0,lastRaw=0,sampleSeq=0,usedSeq=0;
 float rotorTarget=100,testRPM=10,setupRPM=DEFAULT_SETUP_RPM,workRPM=DEFAULT_WORK_RPM,rotorActual=0,mass=NAN,deltaGrams=NAN,result=NAN;
@@ -350,6 +360,9 @@ String refStart(){float p[MAX_POINTS];unsigned n;double v,t,st,dur;if(!parseSpee
 String executeCommand(){String a=apiArg("action");double v;uint32_t token;
  if(state==OTA_RUNNING){if(a=="stop")otaCancel=true;return "OTA выполняется";}
  if(a=="stop"){weightCapture=false;abortRun();return "";}
+#ifndef VZK_HOST_TEST
+ if(otaBenchMotionLocked.load())return "Стенд OTA: идёт самопроверка";
+#endif
  if(a=="ota"){if(!otaReleaseSupported())return "OTA отключено: требуется проверка подписи и отката";if(state!=IDLE||moving()||rotorActual>0||!boundsReady()||pos()!=0)return "Поднимите головку в Set Up и остановите прибор";
 #ifndef VZK_HOST_TEST
  if(WiFi.status()!=WL_CONNECTED)return "Подключите прибор к Wi-Fi с интернетом";
@@ -390,7 +403,11 @@ String executeCommand(){String a=apiArg("action");double v;uint32_t token;
  return "Некорректная команда или значение";
 }
 void command(){String e;{Guard g;e=executeCommand();}apiSend(e.length()?409:200,"text/plain; charset=utf-8",e.length()?e:String("OK"));}
-void wifiCommand(){String s=apiArg("ssid"),p=apiArg("pass");String e;{Guard g;if(state!=IDLE&&state!=WIFI_BANNER)e="Остановите цикл";else if(moving()||s.isEmpty()||s.length()>32||p.length()>63||!storageOK)e="Проверьте настройки";else{prefs.putString("ssid",s);prefs.putString("pass",p);}}if(e.length()){apiSend(409,"text/plain; charset=utf-8",e);return;}apiSend(200,"text/plain; charset=utf-8","Подключение");
+void wifiCommand(){
+#ifndef VZK_HOST_TEST
+ if(otaBenchMotionLocked.load()){apiSend(409,"text/plain","Стенд OTA: идёт самопроверка");return;}
+#endif
+ String s=apiArg("ssid"),p=apiArg("pass");String e;{Guard g;if(state!=IDLE&&state!=WIFI_BANNER)e="Остановите цикл";else if(moving()||s.isEmpty()||s.length()>32||p.length()>63||!storageOK)e="Проверьте настройки";else{prefs.putString("ssid",s);prefs.putString("pass",p);}}if(e.length()){apiSend(409,"text/plain; charset=utf-8",e);return;}apiSend(200,"text/plain; charset=utf-8","Подключение");
  Serial.println("Wi-Fi: explicit station connection requested");
  const auto result=WiFi.begin(s.c_str(),p.c_str());
  Serial.printf("Wi-Fi: station begin returned %d\n",static_cast<int>(result));
@@ -412,6 +429,7 @@ void serialCommands(){while(Serial.available()){char c=Serial.read();if(c=='\r'|
 void networkTask(void*){
 #if !defined(VZK_HOST_TEST) && VZK_ENABLE_BLE
  startBle();
+ otaBenchNetworkReady.store(BleBridge::started);
 #endif
  for(;;){if(localWebEnabled)server.handleClient();
 #ifndef VZK_HOST_TEST
@@ -423,11 +441,18 @@ void networkTask(void*){
  vTaskDelay(1);}}
 void setup(){
  Serial.begin(115200);digitalWrite(ROTOR_E,HIGH);digitalWrite(LIFT_E,HIGH);pinMode(ROTOR_E,OUTPUT);pinMode(LIFT_E,OUTPUT);for(int p:{ROTOR_S,ROTOR_D,LIFT_S,LIFT_D}){digitalWrite(p,LOW);pinMode(p,OUTPUT);}pinMode(ENDSTOP,INPUT);for(auto&k:keys)pinMode(k.pin,INPUT_PULLUP);
- stateMutex=xSemaphoreCreateMutex();if(!stateMutex){Serial.println("Mutex failed");return;}
 #ifndef VZK_HOST_TEST
+ otaBenchStarted=millis();
+ esp_ota_img_states_t bootState;
+ const auto* running=esp_ota_get_running_partition();
+ otaBenchPending=running&&esp_ota_get_state_partition(running,&bootState)==ESP_OK&&bootState==ESP_OTA_IMG_PENDING_VERIFY;
+ otaBenchSignatureOK=OtaBench::signatureSelfTest();
+ Serial.printf("OTA BENCH: signature vectors=%s pending=%d\n",otaBenchSignatureOK?"pass":"fail",otaBenchPending);
+ if(!otaBenchPending&&otaBenchSignatureOK)otaBenchMotionLocked.store(false);
  finiteJogTicket.next=esp_random();
  if(!finiteJogTicket.next)finiteJogTicket.next=1;
 #endif
+ stateMutex=xSemaphoreCreateMutex();if(!stateMutex){Serial.println("Mutex failed");return;}
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
  liftTimer=timerBegin(1000000);if(liftTimer){timerAttachInterrupt(liftTimer,&liftTick);timerAlarm(liftTimer,1000000/TICK_HZ,true,0);}
 #else
@@ -471,6 +496,34 @@ void setup(){
   Serial.println("BLE-only boot: Wi-Fi and HTTP deferred");
  }
  notice="Готов. Установите границы Z";enter(WIFI_BANNER);if(!storageOK||!liftTimer){fail("Память или таймер недоступны");}
- if(xTaskCreatePinnedToCore(networkTask,"vzk_web",10240,nullptr,1,nullptr,0)!=pdPASS)fail("Ошибка запуска Web");
+ const bool taskStarted=xTaskCreatePinnedToCore(networkTask,"vzk_web",10240,nullptr,1,nullptr,0)==pdPASS;
+ if(!taskStarted)fail("Ошибка запуска Web");
+#ifndef VZK_HOST_TEST
+ otaBenchSetupOK=taskStarted&&storageOK&&liftTimer;
+#endif
 }
-void loop(){if(!stateMutex){delay(100);return;}bool dirty;{Guard g;readScale();buttons();cycle();weightCycle();serialCommands();dirty=draw();}if(dirty)oled.sendBuffer();delay(1);}
+#ifndef VZK_HOST_TEST
+void otaBenchBootCheck(){
+ if(!otaBenchPending)return;
+ // Keep all motion inhibited during first-boot checks.
+ if(otaBenchSetupOK){Guard g;readScale();}
+ const uint32_t elapsed=millis()-otaBenchStarted;
+ if(otaBenchSignatureOK&&otaBenchSetupOK&&otaBenchNetworkReady.load()&&scaleFresh()&&rawOK()&&elapsed>=1000){
+  otaBenchPending=false;
+  if(esp_ota_mark_app_valid_cancel_rollback()==ESP_OK){
+   otaBenchMotionLocked.store(false);
+   Serial.println("OTA BENCH: first boot confirmed");
+   return;
+  }
+  Serial.println("OTA BENCH: confirming failed, requesting rollback");
+ }else if(elapsed<12000&&otaBenchSignatureOK)return;
+ otaBenchPending=false;
+ const esp_err_t error=esp_ota_mark_app_invalid_rollback_and_reboot();
+ Serial.printf("OTA BENCH: rollback failed (%s); motion inhibited\n",esp_err_to_name(error));
+}
+#endif
+void loop(){
+#ifndef VZK_HOST_TEST
+ if(otaBenchMotionLocked.load()){otaBenchBootCheck();delay(1);return;}
+#endif
+ if(!stateMutex){delay(100);return;}bool dirty;{Guard g;readScale();buttons();cycle();weightCycle();serialCommands();dirty=draw();}if(dirty)oled.sendBuffer();delay(1);}

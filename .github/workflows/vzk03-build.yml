@@ -115,6 +115,8 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror firmware/v3/finite_jog_test.cpp -o "$RUNNER_TEMP/finite_jog_test"
           "$RUNNER_TEMP/finite_jog_test" | tee ci-output/finite-jog-test.log
           node tests/ble-jog.mjs | tee ci-output/web-test.log
+          g++ -std=c++17 -Wall -Wextra -Werror firmware/v3/ota_bench_test.cpp -lcrypto -o "$RUNNER_TEMP/ota_bench_test"
+          "$RUNNER_TEMP/ota_bench_test" | tee ci-output/ota-bench-test.log
           mkdir -p "$RUNNER_TEMP/vzk-build"
           arduino-cli compile --fqbn "$FQBN" --build-property upload.maximum_size=2031616 --output-dir "$RUNNER_TEMP/vzk-build" "$src" 2>&1 | tee ci-output/firmware-build.log
           python3 - "$src" "$RUNNER_TEMP/vzk-build" <<'PY'
@@ -138,21 +140,20 @@ jobs:
           if not match:
               raise SystemExit('Missing v3 version')
           version = match.group(1)
-          out = pathlib.Path('ci-output/ota-candidate')
-          out.mkdir()
-          name = f'vzk03-{version}.bin'
-          (out/name).write_bytes(data)
+          boot = (build / 'viscometer.ino.bootloader.bin').read_bytes()
+          if hashlib.sha256(boot).hexdigest() != 'f508dfe30f34c2490ec08caaa96f20dc2853f66a0a92f6fb759b205e82924f29':
+              raise SystemExit('Bootloader differs from the verified 3.3.6 artifact')
+          if hashlib.sha256(pt).hexdigest() != '6d574ef034d3df9cc43f75e69b0ab9d6a6e6904c8393a1a8cb1a9e789e24adef':
+              raise SystemExit('Partition binary differs from the verified 3.3.6 artifact')
           sha = hashlib.sha256(data).hexdigest()
-          target = re.search(r'OTA_HARDWARE\[\]\s*=\s*"([a-z0-9-]+)"', (src/'config.h').read_text())
-          if not target:
-              raise SystemExit('Missing OTA hardware variant')
-          (out/'manifest.txt').write_text(f'{version}\n{len(data)}\n{sha}\n{target.group(1)}\n')
-          (out/'STATUS.txt').write_text('UNVALIDATED OTA CANDIDATE. Do not publish until hardware testing and explicit approval.\n')
-          print(f'{name}: {len(data)} bytes / {parts[0,16][1]} bytes, SHA-256 {sha}')
+          print(f'USB bench {version}: {len(data)} bytes / {parts[0,16][1]} bytes, SHA-256 {sha}')
           PY
           mkdir -p ci-output/debug
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.elf" ci-output/debug/
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.map" ci-output/debug/
+          nm_tool=$(find "$HOME/.arduino15/packages/esp32/tools/esp-x32" -name xtensa-esp32-elf-nm -print -quit)
+          "$nm_tool" "$RUNNER_TEMP/vzk-build/viscometer.ino.elf" > "$RUNNER_TEMP/ota-bench-symbols"
+          grep -E ' [Tt] verifyRollbackLater$' "$RUNNER_TEMP/ota-bench-symbols" | tee ci-output/debug/rollback-hook.txt
           mkdir -p ci-output/usb-flash
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.bin" ci-output/usb-flash/application.bin
           cp "$RUNNER_TEMP/vzk-build/viscometer.ino.bootloader.bin" ci-output/usb-flash/bootloader.bin
