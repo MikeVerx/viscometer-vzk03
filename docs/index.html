@@ -325,7 +325,7 @@ async function refreshSeries(device){
   $('seriesTable').replaceChildren();
  }
  if(!key){text('seriesStatus',device?.seriesMax?'Завершённая серия появится здесь.':'');return;}
- if(seriesCache?.key===key||seriesBusy||reportBusy||traceBusy||Date.now()<seriesRetryAt)return;
+ if(seriesCache?.key===key||seriesRaw?.key===key||seriesBusy||reportBusy||traceBusy||Date.now()<seriesRetryAt)return;
  seriesBusy=true;
  text('seriesStatus','Загрузка результатов серии…');
  try{
