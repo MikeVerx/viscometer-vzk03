@@ -18,7 +18,7 @@ constexpr bool HOLD_LIFT=true;
 constexpr long DEFAULT_SCALE_OFFSET=1218902L;
 constexpr float DEFAULT_SCALE_FACTOR=28333.0703125f;
 constexpr unsigned MAX_POINTS=16;
-constexpr char VERSION[]="3.3.9-TMC2209-SERIES-BLE";
+constexpr char VERSION[]="3.3.10-TMC2209-REPORT-SERIES-DEV";
 constexpr char OTA_HARDWARE[]="vzk03-esp32-tmc2209-4m";
 // Temporary, operator-confirmed HTTPS channel. It verifies a checksum, not a signature.
 constexpr bool otaLegacySupported(){return false;}

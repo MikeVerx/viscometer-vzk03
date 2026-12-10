@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <atomic>
 #include <initializer_list>
+#include <utility>
+#include <new>
 #include "config.h"
 #include "motion_core.h"
 #include "revolution_diagnostics.h"
@@ -92,6 +94,15 @@ struct SeriesPoint {
 
 };
 SeriesPoint series[MAX_SERIES];
+// Two most recent completed series in RAM; the working series is independent.
+constexpr unsigned SERIES_HISTORY=2;
+struct SavedSeries {
+ RunMeta meta;
+ unsigned requested=0;
+ SeriesPoint points[MAX_SERIES];
+};
+SavedSeries* savedSeries=nullptr;
+unsigned nextSavedSeries=0;
 unsigned seriesSize=0,seriesDone=0,zeroRetry=0;
 bool seriesActive=false,afterStop=false;
 RevolutionDiagnostics::Accumulator rotation(STEPS_PER_REV,1);
@@ -233,7 +244,12 @@ void returnTop(){float speed=workRPM;rotorStop();refRun=false;if(!boundsReady())
 String runError(bool reference,float rpm){if(state!=IDLE||moving()||rotorActual>0)return "Прибор занят";if(!storageOK||!liftTimer)return "Ошибка памяти или таймера";if(!boundsReady())return "Задайте Set Up и Set Down";if(!scaleSafe())return "HX711: нет сигнала или перегрузка";if(!reference&&(!fluidValid||rpm<fluid.lo||rpm>fluid.hi||!isfinite(empiricalSensitivity(fluid.points,fluid.pointsCount,fluid.ref,rpm))||empiricalSensitivity(fluid.points,fluid.pointsCount,fluid.ref,rpm)==0))return "Нет калибровки для этих RPM";if(!reference&&count>=HISTORY_MAX)return "История заполнена: выгрузите CSV";return "";}
 constexpr float AUTO_DESCENT_RPM = 100.0f;
 static_assert(AUTO_DESCENT_RPM <= LIFT_MAX, "Automatic descent exceeds the lift speed limit");
-bool beginRun(bool reference,unsigned runs=0){String e=runError(reference,rotorTarget);if(e.length()){notice=e;return false;}refRun=reference;pointIndex=0;refCount=reference?0:refCount;result=NAN;deltaGrams=NAN;notice=reference?"Автокалибровка началась":"Промер начался";
+bool beginRun(bool reference,unsigned runs=0){String e=runError(reference,rotorTarget);if(e.length()){notice=e;return false;}
+  if(!reference&&runs&&!savedSeries){
+    savedSeries=new(std::nothrow) SavedSeries[SERIES_HISTORY];
+    if(!savedSeries){notice="Недостаточно памяти для архива серий";return false;}
+  }
+  refRun=reference;pointIndex=0;refCount=reference?0:refCount;result=NAN;deltaGrams=NAN;notice=reference?"Автокалибровка началась":"Промер начался";
   RunMeta m;m.id=++runId;m.height=workHeight;m.offset=scaleOffset;m.factor=scaleFactor;m.ref=reference?refVisc:fluid.ref;m.temp=reference?refTemp:measurementTemp;m.refTemp=reference?refTemp:fluid.temp;m.rpm=reference?0:rotorTarget;m.k=reference?NAN:empiricalSensitivity(fluid.points,fluid.pointsCount,fluid.ref,rotorTarget);m.residual=reference?NAN:fluid.residual;m.lo=reference?speeds[0]:fluid.lo;m.hi=reference?speeds[pointCount-1]:fluid.hi;m.settle=settleMs/1000;m.duration=pointDuration()/1000;m.reverse=reverseRotor;
   if(reference){refMeta=m;refReason="В процессе";refBlockCount=0;for(unsigned i=0;i<MAX_POINTS;i++){refRawNoise[i]=NAN;refSeconds[i]=0;refIncomplete[i]=false;}}else{measureMeta=m;measureReason="В процессе";measureCal=fluid;measureRawCount=measureBlockCount=0;
     seriesSize=runs;seriesDone=zeroRetry=0;seriesActive=runs>0;afterStop=false;
@@ -331,7 +347,18 @@ void finishSeries(const String& reason){
 }
 void nextSeriesCycle(){
  ++seriesDone;zeroRetry=0;afterStop=false;
- if(seriesDone==seriesSize){finishSeries("");notice=measureReason;returnTop();return;}
+ if(seriesDone==seriesSize){
+   finishSeries("");
+   bool complete=true;
+   for(unsigned i=0;i<seriesSize;++i)if(!isfinite(series[i].estimate))complete=false;
+   if(complete){
+     auto& saved=savedSeries[nextSavedSeries];
+     saved.meta=measureMeta;saved.requested=seriesSize;
+     for(unsigned i=0;i<seriesSize;++i)saved.points[i]=std::move(series[i]);
+     nextSavedSeries=(nextSavedSeries+1)%SERIES_HISTORY;
+   }
+   notice=measureReason;returnTop();return;
+ }
  measureRawCount=measureBlockCount=0;result=deltaGrams=NAN;
  beginZero();
 }
@@ -487,8 +514,14 @@ void live(){String s;{
  for(unsigned i=0;i<refCount;i++){if(i)s+=',';auto&p=refPoints[i];s+="["+numeric(p.rpm)+","+numeric(p.delta)+","+numeric(p.noise)+","+String(p.n)+","+numeric(refMeta.id?refRawNoise[i]:NAN)+","+String(refMeta.id?refSeconds[i]:0)+"]";}s+="],\"refRunId\":"+String(refMeta.id)+",\"measureRunId\":"+String(measureMeta.id)+",\"refFinished\":"+jsonBool(refMeta.finished)+",\"measureFinished\":"+jsonBool(measureMeta.finished)+",\"measureAccepted\":"+jsonBool(measureMeta.accepted)+",\"measureSeconds\":"+String(measureBlockCount)+",\"measureReason\":"+quoted(measureReason)+",\"refReason\":"+quoted(refReason)+",\"refAccepted\":"+jsonBool(refMeta.accepted)+",\"peakLiftRPM\":"+numeric(peakLiftRate*60.0/STEPS_PER_REV)+",\"returnMs\":"+String(lastReturnMs)+",\"uptimeMs\":"+String(millis())+",\"otaPct\":"+String(otaPct)+"}";
  }
 #ifndef VZK_HOST_TEST
- s=s.substring(0,s.length()-1)+",\"heap\":"+String(ESP.getFreeHeap())+",\"minHeap\":"+String(ESP.getMinFreeHeap())+",\"resetReason\":"+String((int)esp_reset_reason())+",\"wifiConnected\":"+jsonBool(WiFi.status()==WL_CONNECTED)+",\"wifiRSSI\":"+String(WiFi.status()==WL_CONNECTED?WiFi.RSSI():0)+",\"lanIP\":"+quoted(WiFi.localIP().toString())+"}";
+ if(!s.startsWith("{\"firmwareVersion\":")||!s.endsWith("}")){
+  apiSend(503,"text/plain","Телеметрия: неполный ответ контроллера");return;
+ }
+ s.remove(s.length()-1);s+=",\"heap\":"+String(ESP.getFreeHeap())+",\"minHeap\":"+String(ESP.getMinFreeHeap())+",\"resetReason\":"+String((int)esp_reset_reason())+",\"wifiConnected\":"+jsonBool(WiFi.status()==WL_CONNECTED)+",\"wifiRSSI\":"+String(WiFi.status()==WL_CONNECTED?WiFi.RSSI():0)+",\"lanIP\":"+quoted(WiFi.localIP().toString())+"}";
 #endif
+ if(!s.startsWith("{\"firmwareVersion\":")||!s.endsWith("}")){
+  apiSend(503,"text/plain","Телеметрия: неполный ответ контроллера");return;
+ }
  apiSend(200,"application/json",s);}
 void liveTick(){String s;{Guard g;s="["+quoted(names[state])+","+quoted(notice)+","+quoted(state==FAULT?errorText:String(""))+","+numeric(rotorActual)+","+numeric(moving()?moveRate*60.0/STEPS_PER_REV:0)+","+numeric(scaleFresh()?displayMass:NAN)+","+numeric(deltaGrams)+","+numeric(result)+","+String(raw)+","+String(pos())+","+String(millis()-stateAt)+","+String(millis())+","+String(sampleSeq>0&&scaleFresh()?1:0)+","+String(moving()?1:0)+","+String(count)+","+String(refCount)+","+String(pointIndex+1)+","+String(pointStats.n)+","+String(measureBlockCount)+","+String(otaPct)+","+String(fluidValid?1:0)+","+String(boundsReady()?1:0)+","+String(refMeta.id)+","+String(measureMeta.id)+","+String(lastReturnMs)+","+numeric(peakLiftRate*60.0/STEPS_PER_REV);
 #ifndef VZK_HOST_TEST
@@ -502,41 +535,83 @@ String csvMeta(const RunMeta& m){return String(m.id)+","+String(m.height)+","+St
 void csv(){unsigned n;bool idle;{Guard g;n=count;idle=(state==IDLE||state==FAULT||state==WIFI_BANNER)&&!moving()&&rotorActual==0;}if(!idle){apiSend(409,"text/plain","Выгрузка после завершения движения");return;}apiHeader("Content-Disposition","attachment; filename=vzk03.csv");apiLength(CONTENT_LENGTH_UNKNOWN);apiSend(200,"text/csv","number,min_mPa_s,mean_mPa_s,max_mPa_s,rpm,temp_C,run_id,height_steps,scale_adc_per_g,scale_offset_adc,tare_adc,tare_1s_sd_adc,ref_mPa_s,ref_temp_C,k,residual_fraction,cal_min_rpm,cal_max_rpm,reverse,settle_s,duration_s,seconds_count,delta_adc_1s,delta_adc_2s,delta_adc_3s,delta_adc_4s,delta_adc_5s,delta_adc_6s,delta_adc_7s,delta_adc_8s,delta_adc_9s,delta_adc_10s,delta_adc_11s,delta_adc_12s,delta_adc_13s,delta_adc_14s,delta_adc_15s,quality_flags\r\n");
  for(unsigned i=0;i<n;++i){Result r;{Guard g;r=history[i];}String row=String(r.id)+","+numeric(r.low)+","+numeric(r.mean)+","+numeric(r.high)+","+numeric(r.rpm)+","+numeric(r.temp)+","+csvMeta(r.meta)+","+String(r.secondsCount);for(unsigned j=0;j<15;++j){row+=",";if(isfinite(r.seconds[j]))row+=numeric(r.seconds[j]);}row+=","+String((unsigned)r.quality)+"\r\n";apiContent(row);if(!apiConnected())return;}apiContent("");}
 String pointJson(const RefPoint& p){return "["+numeric(p.rpm)+","+numeric(p.delta)+","+numeric(p.noise)+","+String(p.n)+"]";}
-String seriesReport(){
- String json=String("{\"requested\":")+String(seriesSize)+",\"points\":[";
- for(unsigned i=0;i<seriesDone;++i){
-   if(i)json+=',';
-   const auto& p=series[i];
-   json+=String("{\"before\":")+numeric(p.before)+",\"after\":"+numeric(p.after)
+void writeSeriesReport(const SeriesPoint* points,unsigned requested,unsigned recorded){
+ apiContent(String("{\"requested\":")+String(requested)+",\"points\":[");
+ for(unsigned i=0;i<recorded;++i){
+   if(i)apiContent(",");
+   const auto& p=points[i];
+   apiContent(String("{\"before\":")+numeric(p.before)+",\"after\":"+numeric(p.after)
     +",\"shift\":"+numeric(p.after-p.before)+",\"raw\":"+numeric(p.raw)
     +",\"span\":"+numeric(p.span)+",\"turnMean\":"+numeric(p.turnMean)
     +",\"turns\":"+String(p.turns)+",\"stepCounted\":"+jsonBool(p.stepCounted)+",\"estimate\":"+numeric(p.estimate)
     +",\"beforeN\":"+String(p.beforeN)+",\"afterN\":"+String(p.afterN)+",\"rawN\":"+String(p.rawN)
     +",\"beforeComplete\":"+jsonBool(p.beforeComplete)+",\"afterComplete\":"+jsonBool(p.afterComplete)
-    +",\"reason\":"+quoted(p.reason)+",\"windows\":[";
+    +",\"reason\":"+quoted(p.reason)+",\"windows\":[");
    for(unsigned phase=0;phase<2;++phase){
-     if(phase)json+=',';
-     json+='[';
+     if(phase)apiContent(",");
+     apiContent("[");
      for(unsigned attempt=0;attempt<p.attempts[phase];++attempt){
-       if(attempt)json+=',';
-       json+='[';
+       if(attempt)apiContent(",");
+       apiContent("[");
        for(unsigned second=0;second<ZERO_WINDOWS;++second){
-         if(second)json+=',';
+         if(second)apiContent(",");
          const auto& w=p.zero[phase][attempt][second];
-         json+="["+numeric(w.mean)+","+String(w.count)+"]";
+         apiContent("["+numeric(w.mean)+","+String(w.count)+"]");
        }
-       json+=']';
+       apiContent("]");
      }
-     json+=']';
+     apiContent("]");
    }
-   json+="]}";
+   apiContent("]}");
  }
- return json+"]}";
+ apiContent("]}");
 }
-void reportMeta(){String s;{Guard g;if((state==IDLE||state==FAULT)&&!moving()&&rotorActual==0){s=String("{\"version\":")+quoted(VERSION)+",\"series\":"+seriesReport()+",\"runId\":"+String(runId)+",\"count\":"+String(count)+",\"height\":"+String(workHeight)+",\"homed\":"+jsonBool(homed)+",\"heightValid\":"+jsonBool(heightValid)+",\"bounds\":"+jsonBool(boundsReady())+",\"factor\":"+String((double)scaleFactor,10)+",\"offset\":"+String(scaleOffset)+",\"stepsPerRev\":"+String(STEPS_PER_REV)+",\"leadMM\":"+numeric(SCREW_LEAD_MM)+",\"ref\":"+metaJson(refMeta)+",\"measure\":"+metaJson(measureMeta)+",\"refReason\":"+quoted(refReason)+",\"measureReason\":"+quoted(measureReason)+",\"fluidValid\":"+jsonBool(fluidValid)+",\"activeK\":"+finiteK(fluidValid?fluid.k:NAN)+",\"activeRef\":"+numeric(fluidValid?fluid.ref:NAN)+",\"activeTemp\":"+numeric(fluidValid?fluid.temp:NAN)+",\"activeLegacy\":"+jsonBool(fluidValid&&fluid.magic==LEGACY_CAL_MAGIC)+",\"refPoints\":[";
- if(refMeta.id)for(unsigned i=0;i<refCount;++i){if(i)s+=',';const auto& p=refPoints[i];s+="["+numeric(p.rpm)+","+numeric(p.delta)+","+numeric(p.noise)+","+String(p.n)+","+numeric(refRawNoise[i])+","+String(refSeconds[i])+"]";}
- s+="],\"activePoints\":[";if(fluidValid)for(unsigned i=0;i<fluid.pointsCount;++i){if(i)s+=',';s+=pointJson(fluid.points[i]);}s+="],\"measurementCalPoints\":[";if(measureMeta.id)for(unsigned i=0;i<measureCal.pointsCount;++i){if(i)s+=',';s+=pointJson(measureCal.points[i]);}s+="]}";}}
- if(!s.length()){apiSend(409,"text/plain","Остановите движение и завершите цикл перед экспортом");return;}apiSend(200,"application/json",s);}
+void reportMeta(){
+ // A report is served only while the drives are idle. Keep the snapshot stable
+ // across the bounded chunks. BLE commits an RPC page after this function returns.
+ Guard g;
+ if((state!=IDLE&&state!=FAULT)||moving()||rotorActual!=0){
+   apiSend(409,"text/plain","Остановите движение и завершите цикл перед экспортом");return;
+ }
+ const SavedSeries* saved=nullptr;
+ const String id=apiArg("series");
+ const bool requestedAttempt=id=="attempt";
+ if(apiHasArg("series")&&!requestedAttempt){
+   if(savedSeries)for(unsigned i=0;i<SERIES_HISTORY;++i){
+     const auto& entry=savedSeries[i];
+     if(entry.meta.id&&String(entry.meta.id)==id)saved=&entry;
+   }
+   if(!saved){apiSend(404,"text/plain","Серия вытеснена или не найдена");return;}
+ }else if(savedSeries){
+   const auto& latest=savedSeries[(nextSavedSeries+SERIES_HISTORY-1)%SERIES_HISTORY];
+   if(latest.meta.id)saved=&latest;
+ }
+ apiLength(CONTENT_LENGTH_UNKNOWN);
+ apiSend(200,"application/json",String("{\"version\":")+quoted(VERSION)+",\"series\":");
+ const bool working=requestedAttempt||(!saved&&seriesSize);
+ if(working)writeSeriesReport(series,seriesSize,seriesDone);
+ else writeSeriesReport(saved?saved->points:nullptr,saved?saved->requested:0,saved?saved->requested:0);
+ apiContent(",\"seriesMeasure\":"+metaJson(working?measureMeta:saved?saved->meta:RunMeta{}));
+ apiContent(",\"seriesHistory\":[");
+ if(savedSeries)for(unsigned i=0;i<SERIES_HISTORY;++i){
+   const auto& entry=savedSeries[(nextSavedSeries+SERIES_HISTORY-1-i)%SERIES_HISTORY];
+   if(!entry.meta.id)break;
+   if(i)apiContent(",");
+   apiContent(String(entry.meta.id));
+ }
+ apiContent("]");
+ apiContent(",\"runId\":"+String(runId)+",\"count\":"+String(count)+",\"height\":"+String(workHeight)+",\"homed\":"+jsonBool(homed)+",\"heightValid\":"+jsonBool(heightValid)+",\"bounds\":"+jsonBool(boundsReady())+",\"factor\":"+String((double)scaleFactor,10)+",\"offset\":"+String(scaleOffset)+",\"stepsPerRev\":"+String(STEPS_PER_REV)+",\"leadMM\":"+numeric(SCREW_LEAD_MM)+",\"ref\":"+metaJson(refMeta)+",\"measure\":"+metaJson(measureMeta)+",\"refReason\":"+quoted(refReason)+",\"measureReason\":"+quoted(measureReason)+",\"fluidValid\":"+jsonBool(fluidValid)+",\"activeK\":"+finiteK(fluidValid?fluid.k:NAN)+",\"activeRef\":"+numeric(fluidValid?fluid.ref:NAN)+",\"activeTemp\":"+numeric(fluidValid?fluid.temp:NAN)+",\"activeLegacy\":"+jsonBool(fluidValid&&fluid.magic==LEGACY_CAL_MAGIC)+",\"refPoints\":[");
+ if(refMeta.id)for(unsigned i=0;i<refCount;++i){
+   if(i)apiContent(",");
+   const auto& p=refPoints[i];
+   apiContent("["+numeric(p.rpm)+","+numeric(p.delta)+","+numeric(p.noise)+","+String(p.n)+","+numeric(refRawNoise[i])+","+String(refSeconds[i])+"]");
+ }
+ apiContent("],\"activePoints\":[");
+ if(fluidValid)for(unsigned i=0;i<fluid.pointsCount;++i){if(i)apiContent(",");apiContent(pointJson(fluid.points[i]));}
+ apiContent("],\"measurementCalPoints\":[");
+ if(measureMeta.id)for(unsigned i=0;i<measureCal.pointsCount;++i){if(i)apiContent(",");apiContent(pointJson(measureCal.points[i]));}
+ apiContent("]}");apiContent("");
+}
 // Latest reference / measurement trace only. Each chunk copies under a short guard;
 // a newly started run aborts this export instead of mixing generations.
 void traceCsv(){bool idle;{Guard g;idle=(state==IDLE||state==FAULT)&&!moving()&&rotorActual==0;}if(!idle){apiSend(409,"text/plain","Выгрузка после завершения движения");return;}bool reference=apiArg("type")=="reference";uint32_t id=0;size_t n=0;unsigned bn=0;RunMeta meta;float rpms[MAX_POINTS]={};{Guard g;meta=reference?refMeta:measureMeta;id=meta.id;if(meta.finished){n=reference?rawCount:measureRawCount;bn=reference?refBlockCount:measureBlockCount;for(unsigned i=0;i<MAX_POINTS;i++)rpms[i]=reference?speeds[i]:meta.rpm;}}

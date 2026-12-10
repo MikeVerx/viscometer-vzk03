@@ -47,7 +47,7 @@ struct RxCallbacks:BLECharacteristicCallbacks{
   if(msg=="!"){if(busy)return;input="";output="";ready=false;tx->setValue("P");return;}
   if(msg[0]=='+'){if(!busy&&input.length()+msg.length()-1<=MAX_FRAME)input+=msg.substring(1);return;}
   if(msg=="="){if(busy||!input.length())return;pending=input;input="";queuedAt=millis();busy=true;ready=false;tx->setValue("P");return;}
-  if(msg[0]=='?'&&ready){if(msg=="?"){tx->setValue(header);return;}int comma=msg.indexOf(',');if(comma<2)return;double off,len;if(!parseNum(msg.substring(1,comma),off)||!parseNum(msg.substring(comma+1),len)||off<0||len<1||len>CHUNK||floor(off)!=off||floor(len)!=len||off>output.length())return;size_t n=min((size_t)len,(size_t)(output.length()-(size_t)off));tx->setValue((const uint8_t*)output.c_str()+(size_t)off,n);}
+  if(msg[0]=='?'&&ready){if(msg=="?"){tx->setValue(header);return;}if(msg=="?c"){uint32_t hash=2166136261u;for(unsigned i=0;i<output.length();++i)hash=(hash^(uint8_t)output[i])*16777619u;char checksum[10];snprintf(checksum,sizeof(checksum),"C%08lx",(unsigned long)hash);tx->setValue((const uint8_t*)checksum,9);return;}int comma=msg.indexOf(',');if(comma<2)return;double off,len;if(!parseNum(msg.substring(1,comma),off)||!parseNum(msg.substring(comma+1),len)||off<0||len<1||len>CHUNK||floor(off)!=off||floor(len)!=len||off>output.length())return;size_t n=min((size_t)len,(size_t)(output.length()-(size_t)off));tx->setValue((const uint8_t*)output.c_str()+(size_t)off,n);}
  }
 };
 struct StopCallbacks:BLECharacteristicCallbacks{void onWrite(BLECharacteristic* c) override{if(c->getValue()=="!"){Lock g;++generation;if(bleActiveGeneration.load())bleActiveGeneration.store(generation);pending="";input="";busy=ready=false;bleStopRequested.store(true);}}};
@@ -221,5 +221,10 @@ void bleServiceLoop(){using namespace BleBridge;if(!started)return;
   Serial.println("BLE: startup window completed");
  }
  String frame;uint32_t stamp=0,gen=0;bool adv=false;{Lock g;if(advertise){advertise=false;adv=true;}if(busy&&pending.length()){frame=pending;pending="";stamp=queuedAt;gen=generation;}}
- if(adv)BLEDevice::startAdvertising();if(!frame.length())return;handle(frame,millis()-stamp,gen);{Lock g;if(gen==generation){output=rpcCapture.body;header=String("R")+String(rpcCapture.status)+","+String((unsigned)rpcCapture.total)+","+String(output.length());ready=true;busy=false;tx->setValue(header);}}
+ if(adv)BLEDevice::startAdvertising();if(!frame.length())return;handle(frame,millis()-stamp,gen);{Lock g;if(gen==generation){output=rpcCapture.body;
+ if(rpcCapture.failed||output.length()!=rpcCapture.body.length()){
+   output="BLE response allocation failed";
+   rpcCapture.status=503;rpcCapture.total=output.length();
+ }
+ header=String("R")+String(rpcCapture.status)+","+String((unsigned)rpcCapture.total)+","+String(output.length());ready=true;busy=false;tx->setValue(header);}}
 }
